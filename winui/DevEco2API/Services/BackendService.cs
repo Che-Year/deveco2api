@@ -1,0 +1,338 @@
+using System.Diagnostics;
+using System.Text.Json;
+
+namespace DevEco2API.Services;
+
+public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount);
+
+/// <summary>
+/// Supervises the bundled headless Python backend (PyInstaller onedir build of main.py):
+/// start/stop, stdout+stderr log capture, health probing, status/model queries and login.
+/// </summary>
+public sealed class BackendService : IDisposable
+{
+    private readonly ConfigStore _store;
+    private readonly HttpClient _http;
+    private Process? _process;
+    private Process? _loginProcess;
+    private bool _intentionalStop;
+    private bool _disposed;
+
+    public BackendService(ConfigStore store)
+    {
+        _store = store;
+        var handler = new HttpClientHandler { UseProxy = false };
+        _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
+    }
+
+    public bool IsRunning { get; private set; }
+    public bool IsStarting { get; private set; }
+    public int Port => _store.Config.Server.Port;
+    public string BaseUrl => _store.BaseUrl;
+
+    /// <summary>Raised from background reader threads with one complete log line.</summary>
+    public event Action<string>? LogReceived;
+    /// <summary>May be raised from a background thread; UI callers must marshal to their dispatcher.</summary>
+    public event Action? StateChanged;
+
+    private void Log(string line) => LogReceived?.Invoke(line);
+    private void RaiseState() => StateChanged?.Invoke();
+
+    public string? FindBackendExecutable()
+    {
+        var fromEnv = Environment.GetEnvironmentVariable("DEVECO2API_BACKEND");
+        if (!string.IsNullOrWhiteSpace(fromEnv) && File.Exists(fromEnv)) return fromEnv;
+
+        var baseDir = AppContext.BaseDirectory;
+        foreach (var relative in new[]
+                 {
+                     Path.Combine("backend", "DevEco2API-Backend.exe"),
+                     "DevEco2API-Backend.exe",
+                 })
+        {
+            var candidate = Path.Combine(baseDir, relative);
+            if (File.Exists(candidate)) return candidate;
+        }
+
+        // Development fallback: walk up from bin/... to the repository root and use dist/.
+        var dir = new DirectoryInfo(baseDir);
+        for (var i = 0; i < 12 && dir != null; i++, dir = dir.Parent)
+        {
+            var candidate = Path.Combine(dir.FullName, "dist", "DevEco2API-Backend", "DevEco2API-Backend.exe");
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
+    private ProcessStartInfo BuildStartInfo(string exe, bool login)
+    {
+        var psi = new ProcessStartInfo
+        {
+            FileName = exe,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            WorkingDirectory = _store.ConfigDirectory,
+        };
+        psi.Environment["PYTHONIOENCODING"] = "utf-8";
+        psi.Environment["PYTHONUNBUFFERED"] = "1";
+        psi.ArgumentList.Add("--config");
+        psi.ArgumentList.Add(_store.ConfigPath);
+        if (login)
+        {
+            psi.ArgumentList.Add("--force-login");
+        }
+        else
+        {
+            psi.ArgumentList.Add("--lazy-auth");
+        }
+        return psi;
+    }
+
+    private void AttachLogPipes(Process process)
+    {
+        process.OutputDataReceived += (_, e) =>
+        {
+            if (e.Data != null) Log(e.Data);
+        };
+        process.ErrorDataReceived += (_, e) =>
+        {
+            if (e.Data != null) Log(e.Data);
+        };
+    }
+
+    public async Task<(bool ok, string message)> StartAsync()
+    {
+        if (IsRunning) return (true, "服务已在运行");
+        if (IsStarting) return (false, "服务正在启动");
+
+        IsStarting = true;
+        RaiseState();
+        try
+        {
+            var exe = FindBackendExecutable();
+            if (exe == null)
+            {
+                IsStarting = false;
+                RaiseState();
+                return (false, "未找到后端程序 DevEco2API-Backend.exe（应位于程序目录的 backend 文件夹）");
+            }
+
+            if (_process != null)
+            {
+                _intentionalStop = true;
+                try { _process.Kill(entireProcessTree: true); } catch { }
+                _process = null;
+                _intentionalStop = false;
+            }
+
+            var psi = BuildStartInfo(exe, login: false);
+            var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+            AttachLogPipes(proc);
+            proc.Exited += (_, _) =>
+            {
+                if (_intentionalStop || _disposed) return;
+                var code = -1;
+                try { code = proc.ExitCode; } catch { }
+                Log($"后端进程已退出（退出码 {code}）");
+                if (ReferenceEquals(_process, proc))
+                {
+                    _process = null;
+                    IsRunning = false;
+                    IsStarting = false;
+                    RaiseState();
+                }
+            };
+
+            _process = proc;
+            Log($"正在启动 DevEco2API ({BaseUrl}) ...");
+            proc.Start();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+
+            var deadline = DateTime.UtcNow.AddSeconds(30);
+            while (DateTime.UtcNow < deadline)
+            {
+                if (proc.HasExited)
+                {
+                    var code = -1;
+                    try { code = proc.ExitCode; } catch { }
+                    IsStarting = false;
+                    IsRunning = false;
+                    if (ReferenceEquals(_process, proc)) _process = null;
+                    RaiseState();
+                    return (false, $"后端进程提前退出（退出码 {code}），请查看运行日志");
+                }
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1200));
+                    using var resp = await _http.GetAsync($"{BaseUrl}/health", cts.Token).ConfigureAwait(false);
+                    if (resp.IsSuccessStatusCode)
+                    {
+                        IsRunning = true;
+                        IsStarting = false;
+                        RaiseState();
+                        Log($"服务已就绪: {BaseUrl} (OpenAI & Anthropic)");
+                        return (true, "服务已启动");
+                    }
+                }
+                catch
+                {
+                    // Not up yet; keep polling.
+                }
+                await Task.Delay(300).ConfigureAwait(false);
+            }
+
+            _intentionalStop = true;
+            try { proc.Kill(entireProcessTree: true); } catch { }
+            _intentionalStop = false;
+            if (ReferenceEquals(_process, proc)) _process = null;
+            IsStarting = false;
+            IsRunning = false;
+            RaiseState();
+            return (false, "启动超时（30 秒内未通过健康检查），请查看运行日志");
+        }
+        catch (Exception ex)
+        {
+            IsStarting = false;
+            IsRunning = false;
+            RaiseState();
+            return (false, $"启动失败: {ex.Message}");
+        }
+    }
+
+    public async Task StopAsync()
+    {
+        if (!IsRunning && !IsStarting && _process == null)
+        {
+            RaiseState();
+            return;
+        }
+        Log("正在停止服务...");
+        _intentionalStop = true;
+        try
+        {
+            if (_process != null)
+            {
+                try { _process.Kill(entireProcessTree: true); } catch { }
+                try
+                {
+                    using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+                    await _process.WaitForExitAsync(cts.Token).ConfigureAwait(false);
+                }
+                catch { }
+                _process.Dispose();
+            }
+        }
+        finally
+        {
+            _process = null;
+            IsRunning = false;
+            IsStarting = false;
+            _intentionalStop = false;
+        }
+        RaiseState();
+        Log("服务已停止");
+        await Task.CompletedTask;
+    }
+
+    public async Task<BackendStatus?> FetchStatusAsync()
+    {
+        try
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1800));
+            using var resp = await _http.GetAsync($"{BaseUrl}/api/status", cts.Token).ConfigureAwait(false);
+            if (!resp.IsSuccessStatusCode) return null;
+            var json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            var loggedIn = root.TryGetProperty("logged_in", out var l) && l.ValueKind == JsonValueKind.True;
+            var userName = root.TryGetProperty("user_name", out var n) && n.ValueKind == JsonValueKind.String
+                ? n.GetString() ?? ""
+                : "";
+            var count = 0;
+            if (root.TryGetProperty("request_count", out var c) && c.TryGetInt32(out var parsed)) count = parsed;
+            return new BackendStatus(loggedIn, userName, count);
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    public async Task<List<string>> FetchModelsAsync()
+    {
+        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
+        using var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
+        var key = _store.Config.Server.ApiKey;
+        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
+        req.Headers.TryAddWithoutValidation("x-api-key", key);
+        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
+        var body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+        if (!resp.IsSuccessStatusCode)
+        {
+            var detail = body.Length > 300 ? body[..300] : body;
+            throw new InvalidOperationException($"HTTP {(int)resp.StatusCode}: {detail.Replace('\n', ' ').Replace('\r', ' ')}");
+        }
+        var ids = new List<string>();
+        using var doc = JsonDocument.Parse(body);
+        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in data.EnumerateArray())
+            {
+                if (item.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
+                {
+                    var value = id.GetString();
+                    if (!string.IsNullOrWhiteSpace(value)) ids.Add(value);
+                }
+            }
+        }
+        return ids;
+    }
+
+    public async Task<int> RunLoginAsync()
+    {
+        if (_loginProcess != null)
+            throw new InvalidOperationException("已有登录流程正在进行");
+        var exe = FindBackendExecutable()
+                  ?? throw new FileNotFoundException("未找到后端程序 DevEco2API-Backend.exe");
+        var psi = BuildStartInfo(exe, login: true);
+        var proc = new Process { StartInfo = psi, EnableRaisingEvents = true };
+        AttachLogPipes(proc);
+        _loginProcess = proc;
+        try
+        {
+            proc.Start();
+            proc.BeginOutputReadLine();
+            proc.BeginErrorReadLine();
+            await proc.WaitForExitAsync().ConfigureAwait(false);
+            return proc.ExitCode;
+        }
+        finally
+        {
+            if (ReferenceEquals(_loginProcess, proc)) _loginProcess = null;
+            try { proc.Dispose(); } catch { }
+        }
+    }
+
+    public void Dispose()
+    {
+        if (_disposed) return;
+        _disposed = true;
+        _intentionalStop = true;
+        try
+        {
+            if (_process != null && !_process.HasExited)
+                _process.Kill(entireProcessTree: true);
+        }
+        catch { }
+        try
+        {
+            if (_loginProcess != null && !_loginProcess.HasExited)
+                _loginProcess.Kill(entireProcessTree: true);
+        }
+        catch { }
+        _http.Dispose();
+    }
+}

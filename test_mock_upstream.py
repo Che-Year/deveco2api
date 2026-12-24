@@ -428,6 +428,14 @@ def main() -> int:
         assert isinstance(c, str) and "[image: data:image/png;base64," in c, f"非视觉模型应降级为文本: {c}"
         print("[+] 非视觉模型：图片降级为 [image: url] 文本（GLM-5.1，实测带图上游 403）")
 
+        # ---- 8b) pass_through_images 总开关：任意模型都保留 image_url 结构（DeepSeek Harness 等客户端）----
+        config.deveco.pass_through_images = True
+        c = _sent_content("GLM-5.1")
+        assert isinstance(c, list) and c[1]["type"] == "image_url", f"开启总开关后应透传多模态数组: {c}"
+        assert c[1]["image_url"]["url"] == "data:image/png;base64,iVBORw0KGgo="
+        print("[+] pass_through_images=true：非白名单模型也原样透传 image_url 多模态数组")
+        config.deveco.pass_through_images = False
+
     # ---- 6) token 保活：keepalive_hours 定时循环自动刷新 ----
     cfg2 = Config()
     cfg2.server.api_key = API_KEY
