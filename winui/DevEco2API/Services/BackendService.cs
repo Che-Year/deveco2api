@@ -3,7 +3,18 @@ using System.Text.Json;
 
 namespace DevEco2API.Services;
 
-public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount);
+public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount, QuotaInfo? Quota);
+
+/// <summary>上游用量配额（后端已统一为 UTC→本地时区，字段同 /api/status 的 quota）。</summary>
+public sealed record QuotaPeriod(
+    int? PeriodHours,
+    string? ResetTime,
+    long Total,
+    long Used,
+    long Remaining,
+    double PercentLeft);
+
+public sealed record QuotaInfo(string Primary, QuotaPeriod Period);
 
 /// <summary>
 /// Supervises the bundled headless Python backend (PyInstaller onedir build of main.py):
@@ -237,12 +248,15 @@ public sealed class BackendService : IDisposable
         await Task.CompletedTask;
     }
 
-    public async Task<BackendStatus?> FetchStatusAsync()
+    public async Task<BackendStatus?> FetchStatusAsync(bool refreshQuota = false)
     {
         try
         {
-            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(1800));
-            using var resp = await _http.GetAsync($"{BaseUrl}/api/status", cts.Token).ConfigureAwait(false);
+            // 配额刷新要打上游，给更宽松的超时
+            var timeoutMs = refreshQuota ? 15000 : 1800;
+            using var cts = new CancellationTokenSource(TimeSpan.FromMilliseconds(timeoutMs));
+            var url = refreshQuota ? $"{BaseUrl}/api/status?refresh_quota=true" : $"{BaseUrl}/api/status";
+            using var resp = await _http.GetAsync(url, cts.Token).ConfigureAwait(false);
             if (!resp.IsSuccessStatusCode) return null;
             var json = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
             using var doc = JsonDocument.Parse(json);
@@ -253,12 +267,56 @@ public sealed class BackendService : IDisposable
                 : "";
             var count = 0;
             if (root.TryGetProperty("request_count", out var c) && c.TryGetInt32(out var parsed)) count = parsed;
-            return new BackendStatus(loggedIn, userName, count);
+            return new BackendStatus(loggedIn, userName, count, ParseQuota(root));
         }
         catch
         {
             return null;
         }
+    }
+
+    private static QuotaInfo? ParseQuota(JsonElement root)
+    {
+        if (!root.TryGetProperty("quota", out var quota) || quota.ValueKind != JsonValueKind.Object)
+            return null;
+        if (!quota.TryGetProperty("primary", out var primaryEl) || primaryEl.ValueKind != JsonValueKind.String)
+            return null;
+        if (!quota.TryGetProperty("periods", out var periods) || periods.ValueKind != JsonValueKind.Object)
+            return null;
+
+        var primary = primaryEl.GetString() ?? "";
+        JsonElement block;
+        if (!periods.TryGetProperty(primary, out block))
+        {
+            // primary 不存在时退回第一个已启用的周期
+            using var e = periods.EnumerateObject().GetEnumerator();
+            if (!e.MoveNext()) return null;
+            primary = e.Current.Name;
+            block = e.Current.Value;
+        }
+        if (block.ValueKind != JsonValueKind.Object) return null;
+
+        long Num(string name, long fallback = 0)
+        {
+            if (block.TryGetProperty(name, out var v) && v.ValueKind == JsonValueKind.Number)
+            {
+                if (v.TryGetInt64(out var i)) return i;
+                if (v.TryGetDouble(out var d)) return (long)d;
+            }
+            return fallback;
+        }
+
+        int? hours = null;
+        if (block.TryGetProperty("period_hours", out var h) && h.ValueKind == JsonValueKind.Number && h.TryGetInt32(out var hv))
+            hours = hv;
+        var reset = block.TryGetProperty("reset_time", out var r) && r.ValueKind == JsonValueKind.String
+            ? r.GetString()
+            : null;
+        double percent = 0;
+        if (block.TryGetProperty("percent_left", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetDouble(out var pv))
+            percent = pv;
+
+        return new QuotaInfo(primary, new QuotaPeriod(hours, reset, Num("total"), Num("used"), Num("remaining"), percent));
     }
 
     public async Task<List<string>> FetchModelsAsync()

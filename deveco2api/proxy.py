@@ -6,6 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from datetime import datetime, timezone
 from typing import Any, AsyncGenerator, Optional
 
 import httpx
@@ -241,6 +242,25 @@ def _build_deveco_body(config: Config, request_body: dict[str, Any]) -> dict[str
         if key in request_body:
             body[key] = request_body[key]
     return body
+
+
+def _format_reset_time(raw: Any) -> Optional[str]:
+    """把上游的 UTC 时间串转为本地时区，格式与 DevEco Code 客户端一致（精确到分钟）。
+
+    上游返回形如 "2026-12-26 00:00:00"，实际是 UTC（客户端按 `${s.replace(" ","T")}Z`
+    解析后取本地小时，所以 UTC 00:00 在 UTC+8 显示为 08:00）。这里做同样的事，
+    保证代理层与客户端显示一致；本地时区无法确定时退回原始字符串。
+    """
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    text = raw.strip()
+    for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S", "%Y-%m-%d %H:%M", "%Y-%m-%dT%H:%M"):
+        try:
+            parsed = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        return parsed.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+    return text
 
 
 def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
@@ -586,8 +606,96 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             return anthropic_error(400, f"Invalid JSON: {e}", "invalid_request_error")
         return {"input_tokens": estimate_input_tokens(request_body)}
 
+    # 配额查询缓存：桌面端每 3 秒轮询 /api/status，不必每次都打上游
+    quota_cache: dict[str, Any] = {"at": 0.0, "data": None}
+    quota_lock = asyncio.Lock()
+
+    async def _fetch_quota() -> Optional[dict[str, Any]]:
+        """查询上游用量配额（POST /sse/codeGenie/queryUsageQuota）。
+
+        客户端实测返回：data.userHourly / userWeekly / userMonthly，
+        每个周期为 {enabled, periodHours, nextResetTime, usage: {模型名: {total, used, remaining}}}。
+        多个模型的数值相同（同一额度池），因此统一取第一个作为整体用量。
+        """
+        if not config.deveco.auth.access_token:
+            return None
+        url = f"{config.deveco.base_url.rstrip('/')}/sse/codeGenie/queryUsageQuota"
+        headers = {
+            "Authorization": f"Bearer {config.deveco.auth.access_token}",
+            "Content-Type": "application/json",
+            # 客户端每次都用新的随机 Chat-Id，不复用会话的 Chat-Id
+            "Chat-Id": chat_id(),
+            "lang": "en",
+        }
+        try:
+            resp = await client.post(url, headers=headers, json={})
+        except httpx.HTTPError as e:
+            logger.warning("查询用量配额失败: %s", e)
+            return None
+        if resp.status_code in (401, 403):
+            if await _try_refresh_token():
+                headers["Authorization"] = f"Bearer {config.deveco.auth.access_token}"
+                try:
+                    resp = await client.post(url, headers=headers, json={})
+                except httpx.HTTPError as e:
+                    logger.warning("刷新后查询用量配额失败: %s", e)
+                    return None
+        if resp.status_code != 200:
+            logger.warning("查询用量配额 HTTP %s: %s", resp.status_code, resp.text[:200])
+            return None
+        try:
+            payload = resp.json()
+        except Exception:
+            return None
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, dict):
+            return None
+
+        periods: dict[str, Any] = {}
+        for key, name in (("userHourly", "hourly"), ("userWeekly", "weekly"), ("userMonthly", "monthly")):
+            block = data.get(key)
+            if not isinstance(block, dict) or not block.get("enabled"):
+                continue
+            usage = block.get("usage")
+            entry = usage.get(next(iter(usage), "")) if isinstance(usage, dict) and usage else None
+            if not isinstance(entry, dict):
+                continue
+            total = int(entry.get("total") or 0)
+            used = int(entry.get("used") or 0)
+            remaining = int(entry.get("remaining") or max(0, total - used))
+            periods[name] = {
+                "enabled": True,
+                "period_hours": block.get("periodHours"),
+                "reset_time": _format_reset_time(block.get("nextResetTime")),
+                "total": total,
+                "used": used,
+                "remaining": remaining,
+                "percent_left": round(remaining / total * 100, 1) if total > 0 else 0.0,
+            }
+        if not periods:
+            return None
+        # 优先展示日/小时级额度（客户端默认显示的就是它）
+        primary = "hourly" if "hourly" in periods else next(iter(periods))
+        return {"primary": primary, "periods": periods}
+
+    async def _get_quota(max_age: float = 30.0) -> Optional[dict[str, Any]]:
+        now = time.monotonic()
+        cached = quota_cache["data"]
+        if cached is not None and now - quota_cache["at"] < max_age:
+            return cached
+        async with quota_lock:
+            # 等锁期间可能已被其他请求刷新
+            if quota_cache["data"] is not None and time.monotonic() - quota_cache["at"] < max_age:
+                return quota_cache["data"]
+            data = await _fetch_quota()
+            if data is not None:
+                quota_cache["data"] = data
+                quota_cache["at"] = time.monotonic()
+            return quota_cache["data"]
+
     @app.get("/api/status")
-    async def api_status():
+    async def api_status(refresh_quota: bool = False):
+        quota = await _get_quota(max_age=0.0 if refresh_quota else 30.0)
         return {
             "status": "ok",
             "logged_in": bool(config.deveco.auth.access_token),
@@ -602,6 +710,7 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             "request_count": stats["request_count"],
             "last_model": stats["last_model"],
             "last_error": stats["last_error"],
+            "quota": quota,
         }
 
     @app.get("/health")
