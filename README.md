@@ -19,7 +19,7 @@
 - **默认适配 `DeepSeek-V4.1-Flash-1017`**（上游实测 1M 上下文 / 128K 输出，默认加入 `thinking_models` 自动剥离思维链）
 - **`/v1/models` 元数据透传**：透传上游 `context_window`、`max_output_tokens`、`thinking_mode`、`tool_call_mode`
 - **macOS 原生 SwiftUI 桌面端**（内置服务开关、菜单栏常驻、开机自启、定制图标、`.dmg` 打包）
-- **Windows 桌面端**（Tkinter + 内嵌 `uvicorn` 线程，支持 PyInstaller 单文件 `.exe` 打包、注册表开机自启）
+- **Windows 桌面端**（Tkinter + 内嵌 `uvicorn` 线程，支持 PyInstaller 单文件 `.exe` 打包、注册表开机自启；高 DPI 自适应、小窗口整页滚轮滚动与窄窗口重排）
 - **跨平台端口占用检测修复**（Linux `98` / macOS `48` / Windows `10048`）
 
 ## 下载与快速使用
@@ -103,6 +103,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
 ```bash
 .venv/bin/python test_anthropic.py
 .venv/bin/python test_mock_upstream.py
+
+# Windows 桌面端：小窗口滚动 / 高 DPI / 响应式布局回归测试（需要桌面会话）
+.venv\Scripts\python.exe -m unittest tests.test_windows_gui -v
 ```
 
 ## 开源许可证
