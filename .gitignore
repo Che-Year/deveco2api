@@ -5,11 +5,16 @@ build/
 dist/
 wheels/
 *.egg-info
+*.spec
 
 # Virtual environments
 .venv
 config.toml
 .login-relay/
+
+# .NET / WinUI build output
+winui/**/bin/
+winui/**/obj/
 
 # macOS
 .DS_Store

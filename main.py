@@ -18,7 +18,7 @@ if sys.platform == "win32":
     except Exception:
         pass
 
-from deveco2api.auth import ensure_auth
+from deveco2api.auth import ensure_auth, login_interactive, save_login_result
 from deveco2api.config import Config, load_config, save_config
 from deveco2api.logger import setup_logger
 from deveco2api.proxy import create_app
@@ -33,6 +33,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--port", type=int, help="监听 port")
     parser.add_argument("--no-browser", action="store_true", help="登录时不自动打开浏览器")
     parser.add_argument("--login", action="store_true", help="仅执行登录并保存 token")
+    parser.add_argument("--force-login", action="store_true", help="强制重新执行浏览器 OAuth 登录并保存 token（桌面端重新登录使用）")
     parser.add_argument("--lazy-auth", action="store_true", help="未登录也先启动服务（供桌面端 UI 控制）")
     parser.add_argument("--login-relay", action="store_true", help="无头/远程登录：启动登录中继，浏览器（可经隧道）完成授权")
     parser.add_argument("--relay-port", type=int, default=8788, help="登录中继监听端口（默认 8788）")
@@ -76,6 +77,15 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.login:
         ensure_auth(config, str(config_path))
+        return 0
+
+    if args.force_login:
+        try:
+            result = login_interactive(config)
+            save_login_result(config, result, str(config_path))
+        except Exception as e:
+            logger.error("登录失败: %s", e)
+            return 1
         return 0
 
     if not args.lazy_auth:

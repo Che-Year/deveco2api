@@ -19,15 +19,16 @@
 - **默认适配 `DeepSeek-V4.1-Flash-1017`**（上游实测 1M 上下文 / 128K 输出，默认加入 `thinking_models` 自动剥离思维链）
 - **`/v1/models` 元数据透传**：透传上游 `context_window`、`max_output_tokens`、`thinking_mode`、`tool_call_mode`
 - **macOS 原生 SwiftUI 桌面端**（内置服务开关、菜单栏常驻、开机自启、定制图标、`.dmg` 打包）
-- **Windows 桌面端**（Tkinter + 内嵌 `uvicorn` 线程，支持 PyInstaller 单文件 `.exe` 打包、注册表开机自启；界面重制为与 macOS SwiftUI 版一致的卡片式设计：浅灰分组背景、白色圆角卡片、分段协议选择器、macOS 风格开关/复选框/圆角输入框、可折叠日志；高 DPI 自适应、小窗口整页滚轮滚动与窄窗口重排）
+- **Windows 桌面端（WinUI 3）**：基于 Windows App SDK / WinUI 3 的现代极简界面（云母背景、大圆角卡片、圆角输入框与按钮、自绘胶囊状态、Fluent 图标），自包含打包无需预装 .NET 运行时或 Windows App Runtime；内置无头 Python 网关后端，由 WinUI 3 前端管理启停/登录/日志/配置；保留高 DPI 自适应、小窗口整页滚动与窄窗口重排。旧版 Tkinter 界面仍保留在 `windows/deveco2api_gui.py` 作为兼容回退。
 - **跨平台端口占用检测修复**（Linux `98` / macOS `48` / Windows `10048`）
 
 ## 下载与快速使用
 
-![Windows 新版界面（与 macOS SwiftUI 版对齐）](docs/windows-ui.png)
+![Windows WinUI 3 新版界面](docs/windows-ui-winui3.png)
 
 前往本仓库 [Releases](../../releases/latest) 页面下载：
-- **Windows**：`DevEco2API-Windows.exe`（单文件测试版，已包含小窗口整页滚轮滚动、高 DPI 自适应与窄窗口重排修复）
+- **Windows（WinUI 3，推荐）**：`DevEco2API-WinUI3-Windows-x64.zip`（**解压后双击 `DevEco2API.exe`**；自包含测试包，无需安装 Python / .NET / Windows App Runtime；已包含小窗口整页滚轮滚动、高 DPI 自适应与窄窗口重排修复）
+- **Windows（旧版 Tkinter）**：`DevEco2API-Windows.exe`（单文件兼容回退，若旧 Release 仍提供）
 - **macOS**：`DevEco2API-macOS.dmg`（若当前 Release 提供；打开后拖入 `Applications`）
 
 ### 配合 ccswitch + Claude Code 使用
@@ -40,6 +41,38 @@
 4. 点击 **复制** 将请求地址与 API Key 粘贴到 ccswitch 的自定义供应商配置中即可使用。
 
 > **关于 400k / 1M 上下文显示**：华为 DevEco 上游 `DeepSeek-V4.1-Flash-1017` 实际返回 `context_window = 1048576`（1M）、`output = 131072`（128K）。若客户端（如 betterclaudecodecli / Claude Code）进度条仍显示 `400k`，通常是客户端前端按模型名写死的默认值，不会截断代理层请求；可在客户端或 ccswitch 中手动调整上下文上限。
+
+### 在 DeepSeek Harness（DSH）中使用图片
+
+在 Win11 的 DeepSeek Harness 中，如果 DevEco2API 已开启「图片模态透传」却仍提示 **“当前模型不支持图片，请切换支持图片的模型”**，原因不在代理层转发，而在 DSH 的模型能力预检：
+
+- DevEco2API 的 `deveco.pass_through_images` 只控制代理是否把 `image_url` 原样发给上游；
+- DSH 会在把图片放进请求之前检查它自己 `cordis.patch.yml` 中该 provider 模型的 `input` 列表。`deveco` provider 的模型如果没写 `input: [text, image]`，DSH 会默认按纯文本模型处理并直接拦截，请求根本不会到 DevEco2API。
+
+需要在 DSH 的 `cordis.patch.yml`（通常为 `$DSH_HOME/profiles/<profile>/cordis.patch.yml`）的 `deveco` provider 下补上图片能力：
+
+```yaml
+      deveco:
+        apiKeyEnv: DEVECO2API_API_KEY
+        api: openai-completions
+        baseURL: http://127.0.0.1:10102/v1
+        defaultInput: [text, image]
+        models:
+          - id: DeepSeek-V4.1-Flash-1017
+            name: DeepSeek-V4.1-Flash-1017
+            contextWindow: 1048576
+            maxTokens: 131072
+            input: [text, image]
+```
+
+也可以直接运行脚本自动补全（只改 `deveco` provider，修改前自动备份，重复运行安全）：
+
+```powershell
+.venv\Scripts\python.exe scripts\configure_dsh_image_input.py --config "$env:DSH_HOME\profiles\desktop\cordis.patch.yml"
+# 或 --dsh-home <DSH_HOME 目录>
+```
+
+保存后重启 DeepSeek Harness（或在模型设置中重新选择一次 `deveco / DeepSeek-V4.1-Flash-1017`），再重新添加图片发送。代理层对 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 的图片透传均已有回归测试（`test_mock_upstream.py`、`test_anthropic.py`）。
 
 ## 配置文件说明
 
@@ -82,7 +115,19 @@ chmod +x scripts/build_mac_app.sh
 
 ### 打包 Windows（EXE）
 
-在 Windows PowerShell 中运行：
+**WinUI 3 测试版（推荐）**：需要 Python 3.13 + PyInstaller（项目 `.venv`）以及 .NET 8 SDK。在仓库根目录运行：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet "C:\Program Files\dotnet\dotnet.exe"
+# 产物：
+#   dist\DevEco2API-WinUI3\                   （解压即用的 WinUI 3 目录）
+#   dist\DevEco2API-WinUI3-Windows-x64.zip    （Release 上传用压缩包）
+#   dist\DevEco2API-Backend\                  （PyInstaller onedir 无头后端，会被放入 zip 的 backend\）
+```
+
+该脚本先用 PyInstaller 构建无头 Python 后端，再自包含发布 WinUI 3 前端（`WindowsAppSDKSelfContained=true`、`SelfContained=true`），并把后端、图标与使用说明放入发布目录；最终 zip 解压后直接双击 `DevEco2API.exe` 即可。
+
+**旧版 Tkinter（单文件 EXE，兼容回退）**：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
@@ -108,6 +153,8 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
 
 # Windows 桌面端：小窗口滚动 / 高 DPI / 响应式布局回归测试（需要桌面会话）
 .venv\Scripts\python.exe -m unittest tests.test_windows_gui -v
+# DSH 图片能力配置修复脚本测试
+.venv\Scripts\python.exe -m unittest tests.test_dsh_config_patch -v
 ```
 
 ## 开源许可证

@@ -1,6 +1,31 @@
 # DevEco2API Windows 版说明
 
-本分支 `feat/windows-support` 为 Windows 提供与 macOS 版功能对齐的桌面端（基于 Python 标准库 `tkinter` + 内嵌 `uvicorn` 线程，零额外 GUI 运行时依赖）。
+Windows 版同时包含 **WinUI 3（Windows App SDK）现代界面**（推荐）与旧版 Tkinter 界面（兼容回退）。
+
+## WinUI 3 桌面端（推荐，`winui/DevEco2API/`）
+
+- **框架**：C# / .NET 8 + WinUI 3（Windows App SDK 1.8），自包含发布，无需用户预装 .NET 运行时或 Windows App Runtime。
+- **设计**：现代极简风格，云母（Mica）背景 + 半透明白色卡片；卡片圆角 22、按钮 12、输入框 11、分段/控件 10，比旧版 Tkinter 界面更圆润；使用 Segoe Fluent Icons 系统图标与 Consolas 等宽字体。
+- **布局**：自定义融合标题栏；大标题 + 胶囊状态（已停止/启动中/运行中）+ 右上角 ToggleSwitch 开关；卡片外小节标题：ccswitch 连接信息 / 华为账号 / 代理设置 / 运行日志。
+- **控件**：WinUI ComboBox 协议选择、圆角 TextBox、主按钮/次按钮/链接按钮、标准 CheckBox、可折叠运行日志面板（等宽字体、可选中复制、自动滚底）。
+- **架构**：`DevEco2API.exe`（WinUI 3 前端）管理随包附带的 `backend\DevEco2API-Backend.exe`（PyInstaller onedir 打包的 `main.py` 无头后端）。前端负责进程生命周期、日志采集、配置读写（与 Tkinter 版共享 `%APPDATA%\DevEco2API\config.toml` 与 `ui_prefs.json`）、模型刷新、复制与登录；实际代理与鉴权仍由现有 Python 后端完成。
+- **功能对齐**：服务启停、登录/重新登录（`main.py --force-login`）、端口/密钥/模型/复选框配置保存并重启、模型列表刷新下拉、清空日志、开机自启（HKCU Run）、随机 API Key、复制反馈、状态轮询（请求数/账号）。
+- **小窗口与高 DPI**：WinUI 原生按 DPI 缩放；整页 `ScrollViewer` 支持滚轮/触摸板；最小窗口约 500×560 逻辑像素，窄宽度下文本自动换行、输入区自适应；窗口关闭时自动结束后端进程。
+
+### WinUI 3 构建与发布
+前置条件：.NET 8 SDK（`dotnet`）、Python 3.13 + PyInstaller（项目 `.venv`，可用 `uv sync` 与 `uv pip install pyinstaller` 准备）。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet "C:\Program Files\dotnet\dotnet.exe"
+# 产物：dist\DevEco2API-WinUI3\、dist\DevEco2API-WinUI3-Windows-x64.zip
+```
+解压 zip 后直接双击 `DevEco2API.exe`。构建脚本会先打包无头后端，再自包含发布 WinUI 3 前端，并把 `backend\`、图标、使用说明一并放入输出目录。
+
+> 说明：`dotnet publish` 对非打包 WinUI 3 项目可能不复制 `App.xbf` / `MainWindow.xbf` / `DevEco2API.pri`；`build_winui_release.ps1` 已用完整 build 输出覆盖 publish 目录来规避此问题。
+
+## 旧版 Tkinter 桌面端（兼容回退，`windows/deveco2api_gui.py`）
+
+基于 Python 标准库 `tkinter` + 内嵌 `uvicorn` 线程，零额外 GUI 运行时依赖。
 
 ## 功能
 - 一键启停本地 OpenAI & Anthropic 兼容网关（默认 `http://127.0.0.1:10102`）
