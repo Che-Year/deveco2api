@@ -24,9 +24,9 @@
 
 ## 下载与快速使用
 
-前往本仓库 **Releases** 页面下载：
+前往本仓库 [Releases](https://github.com/iivn1026/deveco2api/releases/latest) 页面下载：
 - **macOS**：`DevEco2API-macOS.dmg`（打开后拖入 `Applications`）
-- **Windows**：`DevEco2API-Windows.exe`（由 GitHub Actions 在 `windows-latest` 上自动构建）
+- **Windows**：`DevEco2API-Windows.exe`（双击运行即可）
 
 ### 配合 ccswitch + Claude Code 使用
 
