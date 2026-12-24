@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.RegularExpressions;
@@ -26,6 +27,7 @@ public sealed partial class MainWindow : Window
     private bool _pollingStatus;
     private bool _saving;
     private bool _loginInProgress;
+    private bool _configReadOnlyNoticeShown;
     private string _lastUserName = "";
     private bool _lastLoggedIn;
 
@@ -50,6 +52,20 @@ public sealed partial class MainWindow : Window
 
         ConfigureWindow();
         LoadConfigIntoUi();
+        if (_store.IsReadOnly)
+        {
+            EnterConfigReadOnlyMode();
+        }
+        else
+        {
+            // If the ZIP folder was moved while autostart is enabled, refresh the registry
+            // path to the UI executable that is actually running now.
+            var uiExe = ResolveUiExecutablePath();
+            if (_store.RefreshLaunchAtLoginPathIfEnabled(uiExe))
+            {
+                AppendLogLine($"已更新开机自启路径: {uiExe}");
+            }
+        }
 
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         _statusTimer.Tick += StatusTimer_Tick;
@@ -57,7 +73,7 @@ public sealed partial class MainWindow : Window
         Closed += MainWindow_Closed;
 
         AppendLogLine($"工作配置: {_store.ConfigPath}");
-        if (_store.Prefs.AutoStart)
+        if (!_store.IsReadOnly && _store.Prefs.AutoStart)
         {
             _ = StartServiceAsync();
         }
@@ -174,6 +190,69 @@ public sealed partial class MainWindow : Window
         FooterText.Text = $"配置保存在 {_store.ConfigPath} · 图片透传开启后，还需在客户端模型设置中启用图片输入";
     }
 
+    private static string ResolveUiExecutablePath()
+    {
+        // Explicitly resolve the actual UI apphost in this build directory instead of relying
+        // on Environment.ProcessPath (which can point at a bootstrapper/launcher in other setups).
+        var appHost = Path.Combine(AppContext.BaseDirectory, "DevEco2API.exe");
+        if (File.Exists(appHost)) return Path.GetFullPath(appHost);
+        try
+        {
+            var main = Process.GetCurrentProcess().MainModule?.FileName ?? "";
+            if (!string.IsNullOrWhiteSpace(main) && File.Exists(main)) return Path.GetFullPath(main);
+        }
+        catch { }
+        return "";
+    }
+
+    private void EnterConfigReadOnlyMode()
+    {
+        _suppressEvents = true;
+        try
+        {
+            ServiceToggle.IsEnabled = false;
+            SaveButton.IsEnabled = false;
+            RandomKeyButton.IsEnabled = false;
+            LoginButton.IsEnabled = false;
+            PortBox.IsEnabled = false;
+            ApiKeyBox.IsEnabled = false;
+            ModelBox.IsEnabled = false;
+            SessionReuseCheck.IsEnabled = false;
+            AutoMapCheck.IsEnabled = false;
+            PassThroughImagesCheck.IsEnabled = false;
+            AutoStartCheck.IsEnabled = false;
+            LaunchAtLoginCheck.IsEnabled = false;
+            ProtocolCombo.IsEnabled = false;
+        }
+        finally
+        {
+            _suppressEvents = false;
+        }
+        SetAccountUi(false, "");
+        AccountText.Text = "配置读取失败（只读模式）";
+        FooterText.Text = $"配置文件无法解析，当前为只读模式（原文件未被修改）：{_store.ConfigPath}";
+        AppendLogLine("配置文件无法解析，已进入只读模式：原文件未被修改。请修复或备份后重新启动 DevEco2API。");
+        if (RootGrid.IsLoaded)
+            ShowConfigReadOnlyNotice();
+        else
+            RootGrid.Loaded += ShowConfigReadOnlyNoticeOnce;
+    }
+
+    private void ShowConfigReadOnlyNoticeOnce(object sender, RoutedEventArgs e)
+    {
+        RootGrid.Loaded -= ShowConfigReadOnlyNoticeOnce;
+        ShowConfigReadOnlyNotice();
+    }
+
+    private async void ShowConfigReadOnlyNotice()
+    {
+        if (_configReadOnlyNoticeShown) return;
+        _configReadOnlyNoticeShown = true;
+        await ShowMessageAsync(
+            "配置文件读取失败",
+            $"无法解析配置文件：\n{_store.ConfigPath}\n\n已进入只读模式，原有文件不会被覆盖，也不会启动本地服务。\n请修复该文件，或将它备份后删除，再重新启动 DevEco2API。\n\n错误：{_store.LoadError}");
+    }
+
     private void ApplyProtocolTexts()
     {
         var openai = _store.Prefs.ProtocolMode == "openai";
@@ -256,6 +335,12 @@ public sealed partial class MainWindow : Window
     private async void ServiceToggle_Toggled(object sender, RoutedEventArgs e)
     {
         if (_suppressEvents) return;
+        if (_store.IsReadOnly)
+        {
+            _suppressEvents = true;
+            try { ServiceToggle.IsOn = false; } finally { _suppressEvents = false; }
+            return;
+        }
         if (ServiceToggle.IsOn)
             await StartServiceAsync();
         else
@@ -264,6 +349,7 @@ public sealed partial class MainWindow : Window
 
     private async Task StartServiceAsync()
     {
+        if (_store.IsReadOnly) return;
         if (_backend.IsRunning || _backend.IsStarting) return;
         try
         {
@@ -302,50 +388,63 @@ public sealed partial class MainWindow : Window
     private async Task SaveSettingsAndRestartAsync()
     {
         if (_saving) return;
+        if (_store.IsReadOnly)
+        {
+            await ShowMessageAsync("只读模式", "配置文件无法解析，当前不能保存。请修复或备份后删除配置文件，再重新启动 DevEco2API。");
+            return;
+        }
         if (!int.TryParse(PortBox.Text.Trim(), out var port) || port < 1 || port > 65535)
         {
             await ShowMessageAsync("配置错误", $"端口号无效: {PortBox.Text}");
             return;
         }
 
+        var model = string.IsNullOrWhiteSpace(ModelBox.Text) ? "DeepSeek-V4.1-Flash-1017" : ModelBox.Text.Trim();
+        var edits = new UiEditableSettings(
+            port,
+            ApiKeyBox.Text.Trim(),
+            model,
+            SessionReuseCheck.IsChecked == true,
+            AutoMapCheck.IsChecked == true,
+            PassThroughImagesCheck.IsChecked == true);
+
         _saving = true;
         SaveButton.IsEnabled = false;
         try
         {
-            var c = _store.Config;
-            c.Server.Port = port;
-            c.Server.ApiKey = ApiKeyBox.Text.Trim();
-            c.Deveco.Model = string.IsNullOrWhiteSpace(ModelBox.Text) ? "DeepSeek-V4.1-Flash-1017" : ModelBox.Text.Trim();
-            c.Deveco.SessionReuse = SessionReuseCheck.IsChecked == true;
-            c.Deveco.AutoMapClaudeModels = AutoMapCheck.IsChecked == true;
-            c.Deveco.PassThroughImages = PassThroughImagesCheck.IsChecked == true;
+            // Stop the backend first so any token refresh it made is flushed to config.toml
+            // before we re-read the latest file and patch only the UI-owned keys.
+            var wasActive = _backend.IsRunning || _backend.IsStarting;
+            if (wasActive) await _backend.StopAsync();
+
+            var saved = _store.SaveUiSettings(edits);
             _store.Prefs.AutoStart = AutoStartCheck.IsChecked == true;
             _store.Prefs.ProtocolMode = ProtocolCombo.SelectedItem is ComboBoxItem { Tag: string tag } && tag == "openai"
                 ? "openai"
                 : "anthropic";
-            _store.SaveConfig();
             _store.SavePrefs();
             ApplyProtocolTexts();
-            AppendLogLine($"配置已保存 (model={c.Deveco.Model}, port={port}, session_reuse={c.Deveco.SessionReuse}, pass_through_images={c.Deveco.PassThroughImages})");
-
-            var wasActive = _backend.IsRunning || _backend.IsStarting;
-            if (wasActive) await _backend.StopAsync();
+            AppendLogLine(
+                $"配置已保存 (model={saved.Deveco.Model}, port={saved.Server.Port}, " +
+                $"session_reuse={saved.Deveco.SessionReuse}, pass_through_images={saved.Deveco.PassThroughImages})；正在重启本地服务使设置生效...");
             await StartServiceAsync();
         }
         catch (Exception ex)
         {
             AppendLogLine("保存配置失败: " + ex.Message);
             await ShowMessageAsync("保存失败", ex.Message);
+            if (_store.IsReadOnly) EnterConfigReadOnlyMode();
         }
         finally
         {
             _saving = false;
-            SaveButton.IsEnabled = true;
+            SaveButton.IsEnabled = !_store.IsReadOnly;
         }
     }
 
     private async void AutoStartCheck_Click(object sender, RoutedEventArgs e)
     {
+        if (_store.IsReadOnly) return;
         _store.Prefs.AutoStart = AutoStartCheck.IsChecked == true;
         _store.SavePrefs();
         await Task.CompletedTask;
@@ -353,8 +452,9 @@ public sealed partial class MainWindow : Window
 
     private async void LaunchAtLoginCheck_Click(object sender, RoutedEventArgs e)
     {
+        if (_store.IsReadOnly) return;
         var desired = LaunchAtLoginCheck.IsChecked == true;
-        var (ok, message) = _store.SetLaunchAtLogin(desired);
+        var (ok, message) = _store.SetLaunchAtLogin(desired, ResolveUiExecutablePath());
         AppendLogLine(message);
         if (!ok)
         {
@@ -435,6 +535,7 @@ public sealed partial class MainWindow : Window
 
     private async void RandomKeyButton_Click(object sender, RoutedEventArgs e)
     {
+        if (_store.IsReadOnly) return;
         const string chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
         var bytes = new byte[24];
         System.Security.Cryptography.RandomNumberGenerator.Fill(bytes);
@@ -491,7 +592,7 @@ public sealed partial class MainWindow : Window
     // ------------------------------------------------------------------
     private async void LoginButton_Click(object sender, RoutedEventArgs e)
     {
-        if (_loginInProgress) return;
+        if (_loginInProgress || _store.IsReadOnly) return;
         _loginInProgress = true;
         LoginButton.IsEnabled = false;
         LoginButton.Content = "登录中...";
@@ -523,13 +624,14 @@ public sealed partial class MainWindow : Window
         catch (Exception ex)
         {
             AppendLogLine("华为账号登录未完成: " + ex.Message);
+            if (_store.IsReadOnly) EnterConfigReadOnlyMode();
             await ShowMessageAsync("登录未完成", ex.Message);
         }
         finally
         {
             _loginInProgress = false;
-            LoginButton.IsEnabled = true;
-            UpdateAccountFromConfig();
+            LoginButton.IsEnabled = !_store.IsReadOnly;
+            if (!_store.IsReadOnly) UpdateAccountFromConfig();
         }
     }
 

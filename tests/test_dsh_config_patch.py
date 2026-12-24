@@ -4,7 +4,10 @@
 from __future__ import annotations
 
 import importlib.util
+import io
+import tempfile
 import unittest
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -78,6 +81,31 @@ class DshConfigPatchTests(unittest.TestCase):
     def test_missing_deveco_provider_raises(self) -> None:
         with self.assertRaises(ValueError):
             self.mod.patch_dsh_text("- id: x\n  config:\n    providers: {}\n")
+
+    def test_cli_dry_run_reports_changes_and_does_not_write(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            p = Path(td) / "cordis.patch.yml"
+            p.write_text(self.FIXTURE, encoding="utf-8")
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = self.mod.main(["--config", str(p), "--dry-run"])
+            self.assertEqual(code, 2, out.getvalue() + err.getvalue())
+            self.assertIn("[需要修改]", out.getvalue())
+            self.assertEqual(p.read_text(encoding="utf-8"), self.FIXTURE)
+            self.assertEqual(list(Path(td).glob("*.bak-deveco-vision-*")), [])
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = self.mod.main(["--config", str(p)])
+            self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+            self.assertIn("[已修复]", out.getvalue())
+            self.assertEqual(len(list(Path(td).glob("*.bak-deveco-vision-*"))), 1)
+
+            out, err = io.StringIO(), io.StringIO()
+            with redirect_stdout(out), redirect_stderr(err):
+                code = self.mod.main(["--config", str(p), "--dry-run"])
+            self.assertEqual(code, 0, out.getvalue() + err.getvalue())
+            self.assertIn("[已是最新]", out.getvalue())
 
 
 if __name__ == "__main__":

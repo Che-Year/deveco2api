@@ -16,6 +16,11 @@ DSH 在把图片送进请求之前，会先根据它自己的 provider 模型配
     python scripts/configure_dsh_image_input.py --config <DSH_HOME>/profiles/desktop/cordis.patch.yml
     # 或指定 DSH_HOME / 省略 --config（会自动查找常见位置）：
     python scripts/configure_dsh_image_input.py --dsh-home D:\\path\\to\\dsh-home
+
+退出码：
+    0  实际修改成功，或所有配置都已是最新
+    2  --dry-run 且存在需要修改的文件（未写入任何文件）；--dry-run 且全部已是最新返回 0
+    1  参数/IO/解析错误，或没有找到可处理的配置
 """
 
 from __future__ import annotations
@@ -159,30 +164,43 @@ def main(argv: list[str] | None = None) -> int:
             print("未找到 DSH 的 cordis.patch.yml，请用 --config 指定路径（通常在 $DSH_HOME/profiles/<profile>/cordis.patch.yml）", file=sys.stderr)
             return 2
 
-    patched_any = False
+    fixed = 0
+    already = 0
+    would_change = 0
+    failed = 0
     for path in candidates:
         try:
             text = path.read_text(encoding="utf-8")
             new_text, added = patch_dsh_text(text)
         except Exception as exc:
             print(f"[跳过] {path}: {exc}", file=sys.stderr)
+            failed += 1
             continue
         if new_text == text:
-            print(f"[已配置] {path}（deveco 模型已声明 image 输入）")
+            already += 1
+            print(f"[已是最新] {path}（deveco 模型已声明 image 输入，未修改）")
             continue
-        patched_any = True
         if args.dry_run:
-            print(f"[dry-run] {path}：将补上 {added} 个模型的 input: [text, image] 与 defaultInput")
+            would_change += 1
+            print(f"[需要修改] {path}：将补上 {added} 个模型的 input: [text, image] 与 defaultInput（dry-run，未写入）")
             continue
         backup = path.with_name(path.name + ".bak-deveco-vision-" + time.strftime("%Y%m%d-%H%M%S"))
         shutil.copy2(path, backup)
         path.write_text(new_text, encoding="utf-8")
+        fixed += 1
         print(f"[已修复] {path}：补上 {added} 个模型的 input: [text, image]，并设置 defaultInput")
         print(f"         备份: {backup.name}")
-    if not patched_any and candidates:
-        # 已配置也返回 0；没有可解析的配置则返回 1
-        return 0 if any((p.read_text(encoding="utf-8").find("defaultInput: [text, image]") >= 0) for p in candidates if p.exists()) else 1
-    print("提示：保存后请重启 DeepSeek Harness（或重新选择一次模型），然后重新发送图片。")
+    if failed:
+        print(f"完成但有错误：修复 {fixed} 个，已是最新 {already} 个，需要修改 {would_change} 个，失败 {failed} 个", file=sys.stderr)
+        return 1
+    if args.dry_run:
+        print(f"dry-run 结果：{would_change} 个需要修改，{already} 个已是最新；未写入任何文件。")
+        return 2 if would_change else 0
+    if fixed:
+        print(f"完成：已修复 {fixed} 个文件，{already} 个已是最新。")
+        print("提示：保存后请重启 DeepSeek Harness（或重新选择一次模型），然后重新发送图片。")
+    else:
+        print(f"完成：所有 {already} 个配置都已是最新，无需修改。")
     return 0
 
 

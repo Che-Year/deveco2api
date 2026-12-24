@@ -107,7 +107,7 @@ DevEco2API - WinUI 3 Windows 测试版
 
 1. 解压本压缩包到一个固定文件夹（不要直接在压缩包里运行）。
 2. 双击 DevEco2API.exe 启动。首次启动会自动部署内置的本地网关后端。
-3. 配置保存在 %APPDATA%\DevEco2API\config.toml，不会覆盖之前 Tkinter 版的配置。
+3. 配置保存在 %APPDATA%\DevEco2API\config.toml，直接复用旧版本（含 Tkinter 版）的配置与登录态，不会覆盖已有 token。
 4. 若 SmartScreen 提示“未知发布者”，这是未签名测试包，请核对 Release 的 SHA256 后选择“更多信息 -> 仍要运行”。
 
 说明：

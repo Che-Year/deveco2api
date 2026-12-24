@@ -19,7 +19,7 @@
 - **默认适配 `DeepSeek-V4.1-Flash-1017`**（上游实测 1M 上下文 / 128K 输出，默认加入 `thinking_models` 自动剥离思维链）
 - **`/v1/models` 元数据透传**：透传上游 `context_window`、`max_output_tokens`、`thinking_mode`、`tool_call_mode`
 - **macOS 原生 SwiftUI 桌面端**（内置服务开关、菜单栏常驻、开机自启、定制图标、`.dmg` 打包）
-- **Windows 桌面端（WinUI 3）**：基于 Windows App SDK / WinUI 3 的现代极简界面（云母背景、大圆角卡片、圆角输入框与按钮、自绘胶囊状态、Fluent 图标），自包含打包无需预装 .NET 运行时或 Windows App Runtime；内置无头 Python 网关后端，由 WinUI 3 前端管理启停/登录/日志/配置；保留高 DPI 自适应、小窗口整页滚动与窄窗口重排。旧版 Tkinter 界面仍保留在 `windows/deveco2api_gui.py` 作为兼容回退。
+- **Windows 桌面端（WinUI 3）**：基于 Windows App SDK / WinUI 3 的现代极简界面（云母背景、大圆角卡片、圆角输入框与按钮、胶囊状态、Fluent 图标），自包含打包无需预装 .NET 运行时或 Windows App Runtime；内置无头 Python 网关后端，由 WinUI 3 前端管理启停/登录/日志/配置；保留高 DPI 自适应、小窗口整页滚动与窄窗口重排。Windows 端已统一为 WinUI 3，原 Tkinter 界面不再随仓库发布。
 - **跨平台端口占用检测修复**（Linux `98` / macOS `48` / Windows `10048`）
 
 ## 下载与快速使用
@@ -29,10 +29,20 @@
 前往本仓库 [Releases](../../releases/latest) 页面下载：
 - **Windows（WinUI 3，一键启动 EXE，推荐）**：`DevEco2API-WinUI3-OneClick.exe`（约 62 MB，**单个 exe，双击即用**，无需解压、无需安装 Python / .NET / Windows App Runtime）
 - **Windows（WinUI 3，免安装 ZIP）**：`DevEco2API-WinUI3-Windows-x64.zip`（解压后双击 `DevEco2API.exe`）
-- **Windows（旧版 Tkinter）**：`DevEco2API-Windows.exe`（单文件兼容回退，若旧 Release 仍提供）
 - **macOS**：`DevEco2API-macOS.dmg`（若当前 Release 提供；打开后拖入 `Applications`）
 
-> **一键 EXE 说明**：`DevEco2API-WinUI3-OneClick.exe` 内嵌完整 WinUI 3 前端和内置后端（采用 7-Zip LZMA2 固体压缩，并内置 7zr 解压组件，不依赖系统安装 7-Zip）。首次双击会解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<版本哈希>\`（约几秒），随后自动启动；之后的启动直接复用缓存、立即打开。配置始终保存在 `%APPDATA%\DevEco2API\config.toml`，与旧版共用。
+> **Windows 系统要求（WinUI 3 版）**：Windows 10 1809（`10.0.17763`）及以上 x64；推荐 Windows 11（云母/亚克力效果完整）。不支持 ARM64 或 32 位 Windows。
+>
+> **一键 EXE 说明**：`DevEco2API-WinUI3-OneClick.exe` 内嵌完整 WinUI 3 前端和内置后端（采用 7-Zip LZMA2 固体压缩，并内置 7zr 解压组件，不依赖系统安装 7-Zip）。首次双击会解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\app\`（约几秒，升级时原地替换该目录），随后自动启动；之后的启动直接复用缓存、立即打开。配置始终保存在 `%APPDATA%\DevEco2API\config.toml`，与旧版共用。
+
+### 从旧版（Tkinter）升级
+
+- Windows 端自 v1.2.1 起统一使用 **WinUI 3**；旧版 Tkinter 单文件 `DevEco2API.exe` 不再由新 Release 或 CI 构建发布（历史 Release 仅作归档）。
+- **已有配置与登录态继续有效**：WinUI 版直接复用 `%APPDATA%\DevEco2API\config.toml` 和 `ui_prefs.json`，端口、API Key、模型、token、模型白名单等全部保留，无需重新登录或重新导入配置。
+- **升级步骤**：退出正在运行的旧版 Tkinter 程序（避免占用同一端口）→ 运行新的 `DevEco2API-WinUI3-OneClick.exe`（或解压 ZIP 后运行 `DevEco2API.exe`）→ 如桌面/开始菜单中有旧快捷方式，替换或删除即可；无需卸载旧程序文件。
+- 保存设置时 WinUI 只更新界面可编辑的字段（端口、API Key、模型、3 个开关），不会覆盖 `[deveco.auth]`、`model_aliases`、`thinking_models`、`vision_models` 等字段，也不会把后端刚写入的新 token 回退成旧值。
+- 若 `config.toml` 无法解析，WinUI 会进入**只读模式**并提示修复/备份，原文件和服务都不会被覆盖或启动。
+- 开机自启指向当前实际运行的界面主程序路径；一键版使用稳定的 `%LOCALAPPDATA%\DevEco2API\WinUI3\app\DevEco2API.exe`，升级后路径不变；ZIP 版移动目录后再次启动会自动更新路径。
 
 ### 配合 ccswitch + Claude Code 使用
 
@@ -118,7 +128,7 @@ chmod +x scripts/build_mac_app.sh
 
 ### 打包 Windows（EXE）
 
-**WinUI 3 测试版（推荐）**：需要 Python 3.13 + PyInstaller（项目 `.venv`）以及 .NET 8 SDK。在仓库根目录运行：
+**WinUI 3 版**：需要 Python 3.13 + PyInstaller 6.22.3（项目 `.venv`）以及 .NET 8 SDK。在仓库根目录运行：
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet "C:\Program Files\dotnet\dotnet.exe"
@@ -129,16 +139,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet
 #   dist\DevEco2API-Backend\                  （PyInstaller onedir 无头后端，会被放入 zip 的 backend\）
 ```
 
-该脚本先用 PyInstaller 构建无头 Python 后端，再自包含发布 WinUI 3 前端（仅引用 `Microsoft.WindowsAppSDK.WinUI` 组件包，不再携带未使用的 AI/ML/Widgets/DirectML/ONNX；`WindowsAppSDKSelfContained=true`、`SelfContained=true`），移除未使用的本地化资源与调试文件后把后端、图标与使用说明放入发布目录；最终 zip 解压后直接双击 `DevEco2API.exe` 即可。同时会调用 `scripts\build_winui_oneclick.ps1`（首次自动从 7-zip.org 下载并缓存 7zr.exe 到 `.build-tools\`）生成单文件 `dist\DevEco2API-WinUI3-OneClick.exe`（约 62 MB：内嵌 7z LZMA2 载荷 + .NET 单文件裁剪启动器；首启解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<hash>` 并自动启动，后续直接复用）。
+该脚本先用 PyInstaller 构建无头 Python 后端，再自包含发布 WinUI 3 前端（仅引用 `Microsoft.WindowsAppSDK.WinUI` 组件包，不再携带未使用的 AI/ML/Widgets/DirectML/ONNX；`WindowsAppSDKSelfContained=true`、`SelfContained=true`），移除未使用的本地化资源与调试文件后把后端、图标与使用说明放入发布目录；最终 zip 解压后直接双击 `DevEco2API.exe` 即可。同时会调用 `scripts\build_winui_oneclick.ps1`（首次自动从 7-zip.org 下载 7zr.exe 到 `.build-tools\`，并校验固定的 SHA256 后才允许嵌入）生成单文件 `dist\DevEco2API-WinUI3-OneClick.exe`（约 62 MB：内嵌 7z LZMA2 载荷 + .NET 单文件裁剪启动器；首启解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\app\` 并自动启动，后续直接复用）。
 
-**旧版 Tkinter（单文件 EXE，兼容回退）**：
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
-# 产物：dist\DevEco2API.exe
-```
-
-也可以通过 GitHub Actions（`.github/workflows/build.yml`）在推送 `v*` 标签或手动触发时自动构建 macOS `.dmg` 与 Windows `.exe`。
+也可以通过 GitHub Actions（`.github/workflows/build.yml`）在推送 `v*` 标签或手动触发时自动构建 macOS `.dmg` 与 Windows WinUI 包（ZIP + OneClick EXE，CI 中固定 PyInstaller 版本）。
 
 ## 接口列表
 
@@ -155,8 +158,6 @@ powershell -ExecutionPolicy Bypass -File scripts\build_windows_exe.ps1
 .venv/bin/python test_anthropic.py
 .venv/bin/python test_mock_upstream.py
 
-# Windows 桌面端：小窗口滚动 / 高 DPI / 响应式布局回归测试（需要桌面会话）
-.venv\Scripts\python.exe -m unittest tests.test_windows_gui -v
 # DSH 图片能力配置修复脚本测试
 .venv\Scripts\python.exe -m unittest tests.test_dsh_config_patch -v
 ```

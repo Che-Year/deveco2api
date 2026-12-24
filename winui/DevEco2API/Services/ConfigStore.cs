@@ -1,6 +1,8 @@
+using System.Globalization;
 using System.Text;
 using System.Text.Json;
 using System.Text.Json.Serialization;
+using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using Tomlyn;
 using Tomlyn.Serialization;
@@ -64,20 +66,33 @@ public sealed class UiPrefs
     [JsonPropertyName("protocol_mode")] public string ProtocolMode { get; set; } = "anthropic";
 }
 
+/// <summary>The exact set of config.toml fields owned by the UI.</summary>
+public sealed record UiEditableSettings(
+    int Port,
+    string ApiKey,
+    string Model,
+    bool SessionReuse,
+    bool AutoMapClaudeModels,
+    bool PassThroughImages);
+
 /// <summary>
-/// Owns %APPDATA%\DevEco2API\{config.toml,ui_prefs.json} and the startup registry entry,
-/// using the exact same on-disk format as the Python backend / previous Tkinter GUI.
+/// Owns %APPDATA%\DevEco2API\{config.toml,ui_prefs.json} and the startup registry entry.
+/// SaveUiSettings patches only the UI-owned keys in the latest on-disk TOML text: [deveco.auth]
+/// (tokens written by the Python backend / login subprocess), model_aliases, thinking_models,
+/// vision_models and every other untouched section are preserved byte-for-byte.
 /// </summary>
 public sealed class ConfigStore
 {
     private const string RunKeyPath = @"Software\Microsoft\Windows\CurrentVersion\Run";
-    private const string RunValueName = "DevEco2API";
+    private readonly string _runValueName;
 
     public string ConfigDirectory { get; }
     public string ConfigPath { get; }
     public string PrefsPath { get; }
     public AppConfigModel Config { get; private set; } = new();
     public UiPrefs Prefs { get; private set; } = new();
+    public string? LoadError { get; private set; }
+    public bool IsReadOnly => LoadError != null;
     private readonly JsonSerializerOptions _jsonOptions = new() { WriteIndented = true };
 
     public ConfigStore()
@@ -88,46 +103,145 @@ public sealed class ConfigStore
             : Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "DevEco2API");
         ConfigPath = Path.Combine(ConfigDirectory, "config.toml");
         PrefsPath = Path.Combine(ConfigDirectory, "ui_prefs.json");
+        var overrideRunValue = Environment.GetEnvironmentVariable("DEVECO2API_RUN_VALUE_NAME");
+        _runValueName = string.IsNullOrWhiteSpace(overrideRunValue) ? "DevEco2API" : overrideRunValue.Trim();
     }
 
     public void LoadOrCreate()
     {
-        Directory.CreateDirectory(ConfigDirectory);
-        if (!File.Exists(ConfigPath))
-        {
-            Config = new AppConfigModel();
-            SaveConfig();
-        }
-        else
-        {
-            Reload();
-        }
         LoadPrefs();
+        try
+        {
+            if (!File.Exists(ConfigPath))
+            {
+                Config = new AppConfigModel();
+                WriteConfigText(TomlSerializer.Serialize(Config));
+            }
+            else
+            {
+                Config = ReadConfigFromDisk();
+            }
+            LoadError = null;
+        }
+        catch (Exception ex)
+        {
+            LoadError = ex.Message;
+            Config = new AppConfigModel();
+            throw new InvalidOperationException("读取配置文件失败: " + ex.Message, ex);
+        }
     }
 
     public void Reload()
     {
-        var text = File.ReadAllText(ConfigPath, Encoding.UTF8);
-        Config = TomlSerializer.Deserialize<AppConfigModel>(text) ?? new AppConfigModel();
-        Config.Server ??= new ServerConfigModel();
-        Config.Deveco ??= new DevecoConfigModel();
-        Config.Logging ??= new LoggingConfigModel();
-        Config.Deveco.Auth ??= new AuthConfigModel();
-        Config.Deveco.ModelAliases ??= new Dictionary<string, string>();
-        Config.Deveco.ThinkingModels ??= new List<string>();
-        Config.Deveco.VisionModels ??= new List<string>();
-        if (string.IsNullOrWhiteSpace(Config.Server.Host)) Config.Server.Host = "127.0.0.1";
-        if (Config.Server.Port <= 0) Config.Server.Port = 10102;
-        if (string.IsNullOrWhiteSpace(Config.Server.ApiKey)) Config.Server.ApiKey = "sk-deveco2api";
-        if (string.IsNullOrWhiteSpace(Config.Deveco.Model)) Config.Deveco.Model = "DeepSeek-V4.1-Flash-1017";
+        try
+        {
+            Config = ReadConfigFromDisk();
+            LoadError = null;
+        }
+        catch (Exception ex)
+        {
+            LoadError = ex.Message;
+            Config = new AppConfigModel();
+            throw new InvalidOperationException("读取配置文件失败: " + ex.Message, ex);
+        }
     }
 
-    public void SaveConfig()
+    private static AppConfigModel ParseAndNormalize(string text)
+    {
+        var model = TomlSerializer.Deserialize<AppConfigModel>(text) ?? new AppConfigModel();
+        model.Server ??= new ServerConfigModel();
+        model.Deveco ??= new DevecoConfigModel();
+        model.Logging ??= new LoggingConfigModel();
+        model.Deveco.Auth ??= new AuthConfigModel();
+        model.Deveco.ModelAliases ??= new Dictionary<string, string>();
+        model.Deveco.ThinkingModels ??= new List<string>();
+        model.Deveco.VisionModels ??= new List<string>();
+        if (string.IsNullOrWhiteSpace(model.Server.Host)) model.Server.Host = "127.0.0.1";
+        if (model.Server.Port <= 0) model.Server.Port = 10102;
+        if (string.IsNullOrWhiteSpace(model.Server.ApiKey)) model.Server.ApiKey = "sk-deveco2api";
+        if (string.IsNullOrWhiteSpace(model.Deveco.Model)) model.Deveco.Model = "DeepSeek-V4.1-Flash-1017";
+        return model;
+    }
+
+    private AppConfigModel ReadConfigFromDisk()
+    {
+        var text = File.ReadAllText(ConfigPath, Encoding.UTF8);
+        return ParseAndNormalize(text);
+    }
+
+    private void WriteConfigText(string text)
     {
         Directory.CreateDirectory(ConfigDirectory);
-        var text = TomlSerializer.Serialize(Config);
         if (!text.EndsWith('\n')) text += "\n";
-        File.WriteAllText(ConfigPath, text, new UTF8Encoding(false));
+        // Atomic replace: never truncate an existing config.toml in place.
+        var tempPath = ConfigPath + ".tmp-" + Guid.NewGuid().ToString("N");
+        File.WriteAllText(tempPath, text, new UTF8Encoding(false));
+        try
+        {
+            File.Move(tempPath, ConfigPath, overwrite: true);
+        }
+        catch
+        {
+            try { File.Delete(tempPath); } catch { }
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Saves only the six UI-owned settings. Re-reads the latest config.toml from disk and
+    /// patches those keys in the raw TOML text so tokens / aliases / model lists are never
+    /// overwritten by a stale in-memory snapshot. Refuses to save if the file is missing or
+    /// cannot be parsed (the original file is left untouched).
+    /// </summary>
+    public AppConfigModel SaveUiSettings(UiEditableSettings settings)
+    {
+        if (IsReadOnly)
+            throw new InvalidOperationException("配置文件读取失败，当前为只读模式，已取消保存以保护原文件。");
+        if (!File.Exists(ConfigPath))
+        {
+            LoadError = "配置文件不存在";
+            throw new InvalidOperationException("配置文件不存在，已取消保存以保护现有设置。请重新启动 DevEco2API。");
+        }
+
+        string raw;
+        try
+        {
+            raw = File.ReadAllText(ConfigPath, Encoding.UTF8);
+            _ = ParseAndNormalize(raw); // validate before patching
+        }
+        catch (Exception ex)
+        {
+            LoadError = ex.Message;
+            throw new InvalidOperationException("现有配置文件无法解析，已取消保存以保护原文件: " + ex.Message, ex);
+        }
+
+        string patched;
+        AppConfigModel parsed;
+        try
+        {
+            patched = ConfigTextPatcher.Apply(raw, settings);
+            parsed = ParseAndNormalize(patched);
+        }
+        catch (Exception ex)
+        {
+            LoadError = ex.Message;
+            throw new InvalidOperationException("生成新配置失败，已取消保存以保护原文件: " + ex.Message, ex);
+        }
+
+        if (parsed.Server.Port != settings.Port ||
+            parsed.Server.ApiKey != settings.ApiKey ||
+            parsed.Deveco.Model != settings.Model ||
+            parsed.Deveco.SessionReuse != settings.SessionReuse ||
+            parsed.Deveco.AutoMapClaudeModels != settings.AutoMapClaudeModels ||
+            parsed.Deveco.PassThroughImages != settings.PassThroughImages)
+        {
+            throw new InvalidOperationException("写回校验失败：配置内容与界面设置不一致，已取消保存。");
+        }
+
+        WriteConfigText(patched);
+        Config = parsed;
+        LoadError = null;
+        return Config;
     }
 
     public void LoadPrefs()
@@ -163,39 +277,179 @@ public sealed class ConfigStore
 
     public string BaseUrl => $"http://{Config.Server.Host}:{Config.Server.Port}";
 
-    public bool IsLaunchAtLoginEnabled()
+    public string? GetLaunchAtLoginCommand()
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, false);
-            return key?.GetValue(RunValueName) != null;
+            return key?.GetValue(_runValueName) as string;
         }
         catch
         {
-            return false;
+            return null;
         }
     }
 
-    public (bool ok, string message) SetLaunchAtLogin(bool enabled)
+    public bool IsLaunchAtLoginEnabled()
+        => !string.IsNullOrWhiteSpace(GetLaunchAtLoginCommand());
+
+    /// <summary>
+    /// Registers the actual UI executable path (explicitly supplied by the caller), quoted so
+    /// paths with spaces or CJK characters work. Does not rely on Environment.ProcessPath,
+    /// which may point at a bootstrapper/launcher in some deployments.
+    /// </summary>
+    public (bool ok, string message) SetLaunchAtLogin(bool enabled, string uiExecutablePath)
     {
         try
         {
             using var key = Registry.CurrentUser.OpenSubKey(RunKeyPath, true)
                             ?? Registry.CurrentUser.CreateSubKey(RunKeyPath);
-            if (enabled)
+            if (!enabled)
             {
-                var exe = Environment.ProcessPath ?? "";
-                if (string.IsNullOrEmpty(exe)) return (false, "无法确定当前程序路径");
-                var command = $"\"{exe}\"";
-                key.SetValue(RunValueName, command, RegistryValueKind.String);
-                return (true, $"已开启开机自启: {command}");
+                key.DeleteValue(_runValueName, false);
+                return (true, "已关闭开机自启");
             }
-            key.DeleteValue(RunValueName, false);
-            return (true, "已关闭开机自启");
+            if (string.IsNullOrWhiteSpace(uiExecutablePath) || !File.Exists(uiExecutablePath))
+                return (false, "无法确定当前界面主程序的路径（文件不存在）");
+            var fullPath = Path.GetFullPath(uiExecutablePath);
+            var command = $"\"{fullPath}\"";
+            key.SetValue(_runValueName, command, RegistryValueKind.String);
+            return (true, $"已开启开机自启: {command}");
         }
         catch (Exception ex)
         {
             return (false, $"操作注册表失败: {ex.Message}");
         }
+    }
+
+    /// <summary>If autostart is already enabled, keep the registry path in sync with the current UI executable.</summary>
+    public bool RefreshLaunchAtLoginPathIfEnabled(string uiExecutablePath)
+    {
+        var current = GetLaunchAtLoginCommand();
+        if (string.IsNullOrWhiteSpace(current)) return false;
+        if (string.IsNullOrWhiteSpace(uiExecutablePath) || !File.Exists(uiExecutablePath)) return false;
+        var expected = $"\"{Path.GetFullPath(uiExecutablePath)}\"";
+        if (string.Equals(current, expected, StringComparison.OrdinalIgnoreCase)) return false;
+        var (ok, _) = SetLaunchAtLogin(true, uiExecutablePath);
+        return ok;
+    }
+}
+
+/// <summary>
+/// Minimal line-based TOML patcher for the UI-owned keys. It never serializes the typed model
+/// back over the file; untouched sections (especially [deveco.auth]) stay byte-for-byte intact.
+/// </summary>
+internal static class ConfigTextPatcher
+{
+    private static readonly Regex HeaderRegex = new(@"^\s*\[", RegexOptions.Compiled);
+
+    public static string Apply(string text, UiEditableSettings settings)
+    {
+        var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
+        var trailingNewline = text.EndsWith('\n');
+        var normalized = text.Replace("\r\n", "\n");
+        var lines = normalized.Split('\n').ToList();
+        if (trailingNewline && lines.Count > 0 && lines[^1].Length == 0)
+            lines.RemoveAt(lines.Count - 1);
+
+        var sections = new (string Section, (string Key, string Value)[] Values)[]
+        {
+            ("server", new[]
+            {
+                ("port", settings.Port.ToString(CultureInfo.InvariantCulture)),
+                ("api_key", Quote(settings.ApiKey)),
+            }),
+            ("deveco", new[]
+            {
+                ("model", Quote(settings.Model)),
+                ("session_reuse", Bool(settings.SessionReuse)),
+                ("auto_map_claude_models", Bool(settings.AutoMapClaudeModels)),
+                ("pass_through_images", Bool(settings.PassThroughImages)),
+            }),
+        };
+
+        foreach (var (section, values) in sections)
+            SetSectionValues(lines, section, values);
+
+        var result = string.Join(newline, lines);
+        if (trailingNewline || result.Length > 0) result += newline;
+        return result;
+    }
+
+    private static void SetSectionValues(List<string> lines, string section, (string Key, string Value)[] values)
+    {
+        var headerPattern = new Regex(@"^\s*\[\s*" + Regex.Escape(section) + @"\s*\]\s*(?:#.*)?$", RegexOptions.Compiled);
+        var start = -1;
+        for (var i = 0; i < lines.Count; i++)
+        {
+            if (headerPattern.IsMatch(lines[i]))
+            {
+                start = i;
+                break;
+            }
+        }
+        if (start < 0)
+        {
+            if (lines.Count > 0 && lines[^1].Length > 0) lines.Add("");
+            lines.Add($"[{section}]");
+            foreach (var (key, value) in values) lines.Add($"{key} = {value}");
+            return;
+        }
+
+        var end = lines.Count;
+        for (var i = start + 1; i < lines.Count; i++)
+        {
+            if (HeaderRegex.IsMatch(lines[i]))
+            {
+                end = i;
+                break;
+            }
+        }
+
+        foreach (var (key, value) in values)
+        {
+            var keyPattern = new Regex(@"^(\s*)" + Regex.Escape(key) + @"\s*=", RegexOptions.Compiled);
+            var found = false;
+            for (var i = start + 1; i < end; i++)
+            {
+                var match = keyPattern.Match(lines[i]);
+                if (!match.Success) continue;
+                lines[i] = $"{match.Groups[1].Value}{key} = {value}";
+                found = true;
+                break;
+            }
+            if (found) continue;
+            // Insert before trailing blank lines/comments at the end of the section.
+            var insertAt = end;
+            while (insertAt > start + 1 && (lines[insertAt - 1].Trim().Length == 0 || lines[insertAt - 1].TrimStart().StartsWith('#')))
+                insertAt--;
+            lines.Insert(insertAt, $"{key} = {value}");
+            end++;
+        }
+    }
+
+    private static string Bool(bool value) => value ? "true" : "false";
+
+    private static string Quote(string value)
+    {
+        var sb = new StringBuilder(value.Length + 2);
+        sb.Append('"');
+        foreach (var c in value)
+        {
+            switch (c)
+            {
+                case '\\': sb.Append("\\\\"); break;
+                case '"': sb.Append("\\\""); break;
+                case '\n': sb.Append("\\n"); break;
+                case '\r': sb.Append("\\r"); break;
+                case '\t': sb.Append("\\t"); break;
+                default:
+                    if (c < 0x20 || c == 0x7F) sb.Append("\\u").Append(((int)c).ToString("X4", CultureInfo.InvariantCulture));
+                    else sb.Append(c);
+                    break;
+            }
+        }
+        sb.Append('"');
+        return sb.ToString();
     }
 }
