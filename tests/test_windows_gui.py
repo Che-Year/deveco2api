@@ -155,6 +155,26 @@ class WindowsGuiTests(unittest.TestCase):
         if self.app.var_protocol_mode.get() != "anthropic":
             self.app.var_protocol_mode.set("anthropic")
             self.app._on_protocol_mode_change()
+        for button in (self.app.btn_copy_url, self.app.btn_copy_key, self.app.btn_copy_model):
+            button.set_text("复制")
+        if not self.app._logs_expanded:
+            self.app._toggle_logs()
+        self.app.var_pass_through_images.set(False)
+        self.app.var_session_reuse.set(True)
+        self.app.var_auto_map.set(True)
+        self.app.var_auto_start.set(False)
+        if self.app._model_menu is not None:
+            try:
+                self.app._model_menu.destroy()
+            except tk.TclError:
+                pass
+            self.app._model_menu = None
+        self.app._available_models = []
+        self.app._model_dropdown_visible = False
+        self.app.btn_model_dropdown.grid_forget()
+        self.app._is_running = False
+        self.app._is_starting = False
+        self.app._set_badge("已停止", gui.COLORS["secondary"], gui.COLORS["gray_bg"])
         self.app.clear_log()
         self.app.page.canvas.yview_moveto(0.0)
         self.app.txt_log.yview_moveto(0.0)
@@ -384,6 +404,192 @@ class WindowsGuiTests(unittest.TestCase):
         self.app.var_protocol_mode.set("anthropic")
         self.app._on_protocol_mode_change()
         self.assertFalse(self.app.var_base_url.get().endswith("/v1"))
+
+    # ---- 新界面：macOS SwiftUI 风格控件交互 -------------------------------
+    def _click(self, widget: tk.Misc, x: int = 5, y: int = 5) -> None:
+        widget.event_generate("<Button-1>", x=x, y=y)
+        widget.event_generate("<ButtonRelease-1>", x=x, y=y)
+        self.pump()
+
+    def test_new_visual_theme_is_applied(self) -> None:
+        self.assertEqual(self.app.page.inner.cget("bg"), gui.COLORS["page_bg"])
+        self.assertEqual(self.app._conn_card.body.cget("bg"), gui.COLORS["card_bg"])
+        self.assertEqual(self.app._st_card.body.cget("bg"), gui.COLORS["card_bg"])
+        # 卡片圆角背景已绘制
+        self.assertGreaterEqual(len(self.app._conn_card.find_all()), 1)
+        self.assertEqual(self.app.btn_login._style, "prominent")
+        self.assertEqual(self.app.btn_save._style, "bordered")
+        self.assertEqual(self.app.btn_refresh_models._style, "link")
+        self.assertIsInstance(self.app.seg_protocol, gui.SegmentedControl)
+        self.assertIsInstance(self.app.sw_power, gui.Switch)
+        for checkbox in self.app._checkboxes:
+            self.assertIsInstance(checkbox, gui.CheckBox)
+
+    def test_segmented_control_click_switches_protocol(self) -> None:
+        seg = self.app.seg_protocol
+        self.pump()
+        total_w, seg_w = seg._metrics()
+        # 点击第二段（OpenAI）
+        x = int(seg._pad if hasattr(seg, "_pad") else 0) + int(self.app._px(2) + seg_w * 1.5)
+        self._click(seg, x=x, y=seg.winfo_height() // 2)
+        self.assertEqual(self.app.var_protocol_mode.get(), "openai")
+        self.assertTrue(self.app.var_base_url.get().endswith("/v1"))
+        # 点击第一段（Anthropic）
+        self._click(seg, x=int(self.app._px(2) + seg_w * 0.5), y=seg.winfo_height() // 2)
+        self.assertEqual(self.app.var_protocol_mode.get(), "anthropic")
+        self.assertFalse(self.app.var_base_url.get().endswith("/v1"))
+        # 键盘方向键也可切换
+        seg.event_generate("<KeyPress-Right>")
+        self.pump()
+        self.assertEqual(self.app.var_protocol_mode.get(), "openai")
+        seg.event_generate("<KeyPress-Left>")
+        self.pump()
+        self.assertEqual(self.app.var_protocol_mode.get(), "anthropic")
+
+    def test_button_click_invokes_command(self) -> None:
+        copied: list[str] = []
+        original_copy = self.app._copy
+        self.app._copy = lambda value, btn: copied.append(value)
+        try:
+            self.app.btn_copy_url._command()
+        finally:
+            self.app._copy = original_copy
+        self.assertEqual(copied, [self.app.var_base_url.get()])
+
+        self.app.clear_log()
+        self.app.append_log("to-be-cleared")
+        self.pump()
+        self._click(self.app.btn_clear_log)
+        self.assertEqual(self.app.txt_log.get("1.0", tk.END).strip(), "")
+
+        # 实时复制按钮：点击后剪贴板写入 Base URL，文字短暂变为“已复制”
+        self._click(self.app.btn_copy_url)
+        self.assertEqual(self.app.btn_copy_url._text, "已复制")
+        self.assertEqual(self.root.clipboard_get(), self.app.var_base_url.get())
+        self.app.btn_copy_url.set_text("复制")
+        self.assertFalse(
+            [p for p in self.layout_problems() if "UIButton" in p],
+            "按钮文字切换后不应产生布局问题",
+        )
+
+    def test_checkbox_click_toggles_variable_and_runs_command(self) -> None:
+        checkbox = self.app.cb_pass_through_images
+        self.assertFalse(self.app.var_pass_through_images.get())
+        self._click(checkbox)
+        self.assertTrue(self.app.var_pass_through_images.get())
+        self._click(checkbox)
+        self.assertFalse(self.app.var_pass_through_images.get())
+        # 空格键切换
+        checkbox.event_generate("<KeyPress-space>")
+        self.pump()
+        self.assertTrue(self.app.var_pass_through_images.get())
+        self.assertEqual(self.layout_problems(), [])
+
+    def test_checkbox_command_runs_and_saves_prefs(self) -> None:
+        checkbox = self.app.cb_auto_start
+        self._click(checkbox)
+        self.assertTrue(self.app.var_auto_start.get())
+        prefs = json.loads(self.app.ui_prefs_path.read_text(encoding="utf-8"))
+        self.assertTrue(prefs["auto_start"])
+        self._click(checkbox)
+        self.assertFalse(self.app.var_auto_start.get())
+        prefs = json.loads(self.app.ui_prefs_path.read_text(encoding="utf-8"))
+        self.assertFalse(prefs["auto_start"])
+
+    def test_power_switch_toggles_server_and_badge(self) -> None:
+        calls: list[str] = []
+        original_start, original_stop = self.app.start_server, self.app.stop_server
+
+        def fake_start() -> None:
+            calls.append("start")
+            self.app._is_running = True
+            self.app._set_badge("运行中", gui.COLORS["green"], gui.COLORS["green_bg"])
+
+        def fake_stop() -> None:
+            calls.append("stop")
+            self.app._is_running = False
+            self.app._is_starting = False
+            self.app._set_badge("已停止", gui.COLORS["secondary"], gui.COLORS["gray_bg"])
+
+        self.app.start_server = fake_start
+        self.app.stop_server = fake_stop
+        try:
+            switch = self.app.sw_power
+            self.assertFalse(self.app.var_power.get())
+            self._click(switch)
+            self.assertEqual(calls, ["start"])
+            self.assertTrue(self.app.var_power.get())
+            self.assertEqual(self.app.var_status.get(), "运行中")
+            self.assertEqual(self.app.badge._text, "运行中")
+            self._click(switch)
+            self.assertEqual(calls, ["start", "stop"])
+            self.assertFalse(self.app.var_power.get())
+            self.assertEqual(self.app.badge._text, "已停止")
+        finally:
+            self.app.start_server = original_start
+            self.app.stop_server = original_stop
+            self.app._is_running = False
+            self.app._is_starting = False
+
+    def test_line_edits_keep_entry_behavior(self) -> None:
+        self.assertEqual(self.app.ed_url.entry.cget("state"), "readonly")
+        self.assertEqual(self.app.ed_port.entry.cget("state"), "normal")
+        self.assertEqual(self.app.ed_port.winfo_class(), "Canvas")
+        # 端口输入框可编辑并同步到变量
+        self.app.var_port.set("12345")
+        self.pump()
+        self.assertEqual(self.app.ed_port.entry.get(), "12345")
+        self.app.var_port.set(str(self.app.config.server.port))
+        self.pump()
+        # 输入框始终被圆角外框完整包住
+        for widget in (self.app.ed_url, self.app.ed_api_key, self.app.ed_model, self.app.ed_port):
+            entry = widget.entry
+            self.assertLessEqual(entry.winfo_x() + entry.winfo_width(), widget.winfo_width())
+            self.assertLessEqual(entry.winfo_y() + entry.winfo_height(), widget.winfo_height())
+
+    def test_log_section_can_collapse_and_expand(self) -> None:
+        self.assertTrue(self.app.log_view.winfo_ismapped())
+        expanded_h = self.app.page.inner.winfo_reqheight()
+        self.app._toggle_logs()
+        self.pump()
+        self.assertFalse(self.app.log_view.winfo_ismapped())
+        collapsed_h = self.app.page.inner.winfo_reqheight()
+        self.assertLess(collapsed_h, expanded_h)
+        self.assertEqual(self.layout_problems(), [])
+        self.app._toggle_logs()
+        self.pump()
+        self.assertTrue(self.app.log_view.winfo_ismapped())
+        self.assertGreaterEqual(self.app.page.inner.winfo_reqheight(), expanded_h)
+        self.assertEqual(self.layout_problems(), [])
+
+    def test_models_refresh_shows_dropdown_menu(self) -> None:
+        self.assertFalse(self.app.btn_model_dropdown.winfo_ismapped())
+        self.app._on_models_loaded(["deepseek-v4", "glm-5"], "")
+        self.pump()
+        self.assertTrue(self.app.btn_model_dropdown.winfo_ismapped())
+        self.assertIsNotNone(self.app._model_menu)
+        menu = self.app._model_menu
+        self.assertEqual(menu.entrycget(0, "label"), "deepseek-v4")
+        self.assertEqual(menu.entrycget(1, "label"), "glm-5")
+        menu.invoke(1)
+        self.pump()
+        self.assertEqual(self.app.var_model.get(), "glm-5")
+        self.assertEqual(self.app.ed_model.entry.get(), "glm-5")
+        self.assertEqual(self.layout_problems(), [])
+
+    def test_login_button_busy_state_disables_and_restores(self) -> None:
+        self.assertTrue(self.app.btn_login.enabled)
+        self.app.btn_login.set_enabled(False)
+        self.app.btn_login.set_text("登录中...")
+        self.assertFalse(self.app.btn_login.enabled)
+        self.assertFalse(
+            [p for p in self.layout_problems() if "squeezed" in p],
+            "登录中状态不应压扁按钮",
+        )
+        self.app.btn_login.set_enabled(True)
+        self.app._refresh_account_label()
+        self.assertIn(self.app.btn_login._text, ("登录华为账号", "重新登录"))
+        self.assertTrue(self.app.btn_login.enabled)
 
 
 if __name__ == "__main__":

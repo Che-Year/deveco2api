@@ -1,4 +1,4 @@
-﻿$ErrorActionPreference = "Stop"
+$ErrorActionPreference = "Stop"
 
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
@@ -20,6 +20,7 @@ uv run pyinstaller `
     --windowed `
     --name "DevEco2API" `
     --paths "$RootDir" `
+    --paths "$RootDir\windows" `
     @IconArg `
     --collect-all "deveco2api" `
     --collect-submodules "uvicorn" `
@@ -50,6 +51,7 @@ uv run pyinstaller `
     --hidden-import "deveco2api.id" `
     --hidden-import "deveco2api.logger" `
     --hidden-import "deveco2api.proxy" `
+    --hidden-import "ui_widgets" `
     "$RootDir\windows\deveco2api_gui.py"
 
 Write-Host "==> 3/4 校验 exe 内是否已打包 deveco2api 模块"
@@ -58,7 +60,7 @@ from PyInstaller.archive.readers import CArchiveReader
 arch = CArchiveReader(r'$RootDir\dist\DevEco2API.exe')
 pyz = arch.open_embedded_archive('PYZ.pyz')
 names = set(pyz.toc.keys())
-required = ['deveco2api', 'deveco2api.anthropic', 'deveco2api.auth', 'deveco2api.config', 'deveco2api.proxy']
+required = ['deveco2api', 'deveco2api.anthropic', 'deveco2api.auth', 'deveco2api.config', 'deveco2api.proxy', 'ui_widgets']
 missing = [m for m in required if m not in names]
 if missing:
     raise SystemExit(f'MISSING MODULES IN EXE: {missing}')

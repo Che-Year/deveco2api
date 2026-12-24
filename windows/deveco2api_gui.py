@@ -2,12 +2,12 @@
 # -*- coding: utf-8 -*-
 """DevEco2API Windows 桌面端（基于标准库 Tkinter，支持 PyInstaller 单文件打包）。
 
-功能对齐 macOS SwiftUI 版：
-- 内置服务总开关与状态指示（运行中 / 启动中 / 已停止）
-- ccswitch 连接信息区：一键复制 Base URL、API Key（可随机生成）、默认模型（支持从 /v1/models 刷新下拉）
-- 华为账号登录状态与「登录华为账号」按钮（后台线程执行 OAuth 回调）
-- 代理设置：端口、会话复用（防 5 次/分限流）、自动映射 claude-* 模型名、启动自动开启、开机自动启动（写入 HKCU Run 注册表）
-- 实时运行日志面板
+功能与视觉对齐 macOS SwiftUI 版：
+- 浅灰分组背景 + 白色圆角卡片 + 蓝色强调色的现代界面（windows/ui_widgets.py 自绘控件）
+- 卡片外的小节标题（图标 + 标题）：ccswitch 连接信息 / 华为账号 / 代理设置 / 运行日志
+- 右上角大号开关控制服务启停，标题旁是圆点 + 文字的状态胶囊
+- 分段式「兼容协议」选择器、macOS 风格复选框与开关、圆角输入框、bordered / borderedProminent / link 按钮
+- 小窗口整页滚轮滚动、窄窗口自动重排、高 DPI 自适应；日志区可折叠，滚轮到达边界后衔接整页
 """
 
 from __future__ import annotations
@@ -16,12 +16,10 @@ import json
 import logging
 import os
 import random
-import re
 import string
 import sys
 import threading
 import tkinter as tk
-import tkinter.font as tkfont
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -41,6 +39,35 @@ from deveco2api.config import Config, load_config, save_config
 from deveco2api.logger import setup_logger
 from deveco2api.proxy import create_app
 
+try:
+    from ui_widgets import (
+        COLORS,
+        Card,
+        CheckBox,
+        LineEdit,
+        LogView,
+        SegmentedControl,
+        StatusBadge,
+        Switch,
+        Theme,
+        UIButton,
+        wrap_text_to_width as _wrap_text_to_width,
+    )
+except ImportError:  # 作为包导入（from windows.deveco2api_gui import ...）时
+    from windows.ui_widgets import (  # type: ignore[no-redef]
+        COLORS,
+        Card,
+        CheckBox,
+        LineEdit,
+        LogView,
+        SegmentedControl,
+        StatusBadge,
+        Switch,
+        Theme,
+        UIButton,
+        wrap_text_to_width as _wrap_text_to_width,
+    )
+
 APP_NAME = "DevEco2API"
 REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
@@ -52,7 +79,6 @@ MIN_WINDOW_HEIGHT = 360
 INITIAL_WINDOW_WIDTH = 600
 INITIAL_WINDOW_HEIGHT = 700
 WHEEL_LINES_PER_NOTCH = 3
-_WRAP_TOKEN_RE = re.compile(r"[A-Za-z0-9_.*+/%-]+|\s+|.")
 
 
 def _detect_ui_scale(root: tk.Misc) -> float:
@@ -114,36 +140,7 @@ def _get_work_area(root: tk.Misc) -> tuple[int, int, int, int]:
     return 0, 0, int(root.winfo_screenwidth()), int(root.winfo_screenheight())
 
 
-def _wrap_text_to_width(text: str, font: tkfont.Font, max_width: int) -> str:
-    """把文本按像素宽度折行；英文单词/版本号尽量不拆开，超长 token 才按字符拆。"""
-    if max_width <= 1 or not text:
-        return text
-    reflowed: list[str] = []
-    for paragraph in text.split("\n"):
-        tokens = _WRAP_TOKEN_RE.findall(paragraph)
-        line = ""
-        for token in tokens:
-            if font.measure(line + token) <= max_width:
-                line += token
-                continue
-            if line.strip():
-                reflowed.append(line.rstrip())
-                line = ""
-            token = token.lstrip() if token.isspace() else token
-            if not token:
-                continue
-            while font.measure(token) > max_width and len(token) > 1:
-                cut = len(token) - 1
-                while cut > 1 and font.measure(token[:cut]) > max_width:
-                    cut -= 1
-                reflowed.append(token[:cut])
-                token = token[cut:]
-            line = token
-        reflowed.append(line.rstrip())
-    return "\n".join(reflowed)
-
-
-class _ScrollablePage(ttk.Frame):
+class _ScrollablePage(tk.Frame):
     """整页垂直滚动容器。
 
     - Canvas 内的内容宽度始终等于视口宽度：窗口变窄时控件跟着收缩/重新排版，
@@ -179,7 +176,7 @@ class _ScrollablePage(ttk.Frame):
         self.canvas.grid(row=0, column=0, sticky="nsew")
         self.scrollbar.grid(row=0, column=1, sticky="ns")
 
-        self.inner = ttk.Frame(self.canvas)
+        self.inner = tk.Frame(self.canvas, bg=background)
         self.window_id = self.canvas.create_window((0, 0), window=self.inner, anchor="nw")
         self.inner.bind("<Configure>", self._on_inner_configure, add="+")
         self.canvas.bind("<Configure>", self._on_canvas_configure, add="+")
@@ -233,6 +230,14 @@ class _ScrollablePage(ttk.Frame):
             self.after_idle(_run)
         except tk.TclError:
             self._refresh_pending = False
+
+    def refresh_now(self) -> None:
+        """同步刷新一次滚动区域（初始化窗口尺寸时使用）。"""
+        try:
+            self.update_idletasks()
+            self._reconcile_height()
+        except tk.TclError:
+            pass
 
 
 
@@ -329,12 +334,11 @@ class DevEco2APIWindow:
         self.root = root
         self.root.title("DevEco2API — Anthropic & OpenAI 本地网关")
         self.ui_scale = _detect_ui_scale(root)
-        self._header_compact: Optional[bool] = None
-        self._cards_compact: Optional[bool] = None
+        self.theme = Theme(root, self.ui_scale)
+        self._mode_stacked: Optional[bool] = None
+        self._acc_stacked: Optional[bool] = None
         self._wheel_accum = 0
         self._last_viewport_width = 0
-        self._wrap_font = tkfont.nametofont("TkDefaultFont")
-        self._checkbutton_specs: list[tuple[ttk.Checkbutton, str]] = []
 
         ico = _get_resource_path("AppIcon.ico")
         if ico and sys.platform == "win32":
@@ -364,6 +368,7 @@ class DevEco2APIWindow:
 
         # Tk variables
         self.var_status = tk.StringVar(value="已停止")
+        self.var_power = tk.BooleanVar(value=False)
         self.var_protocol_mode = tk.StringVar(value=self.protocol_mode)
         self.var_base_url = tk.StringVar(value=self._display_base_url())
         self.var_url_label = tk.StringVar(value=self._url_label_text())
@@ -419,6 +424,7 @@ class DevEco2APIWindow:
         self.var_url_label.set(self._url_label_text())
         self.var_protocol_hint.set(self._protocol_hint_text())
         self._save_ui_prefs()
+        self.page.schedule_refresh()
 
     def _load_or_init_config(self) -> Config:
         if not self.config_path.exists():
@@ -456,15 +462,36 @@ class DevEco2APIWindow:
         self._save_ui_prefs()
 
     def _setup_styles(self) -> None:
-        style = ttk.Style()
-        if sys.platform == "win32":
-            try:
-                style.theme_use("vista")
-            except Exception:
-                pass
-        style.configure("Title.TLabel", font=("Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC", 16, "bold"))
-        style.configure("Sub.TLabel", foreground="#666666")
-        style.configure("Section.TLabelframe.Label", font=("Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC", 10, "bold"))
+        style = ttk.Style(self.root)
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        page_bg = COLORS["page_bg"]
+        card_bg = COLORS["card_bg"]
+        for name, trough, thumb, active in (
+            ("Slim.Vertical.TScrollbar", page_bg, "#C7C7CC", "#AEAEB2"),
+            ("SlimLog.Vertical.TScrollbar", card_bg, "#D1D1D6", "#AEAEB2"),
+        ):
+            style.configure(
+                name,
+                gripcount=0,
+                background=thumb,
+                darkcolor=trough,
+                lightcolor=trough,
+                troughcolor=trough,
+                bordercolor=trough,
+                arrowcolor="#8E8E93",
+                arrowsize=self._px(7),
+                width=self._px(9),
+                relief="flat",
+                borderwidth=0,
+            )
+            style.map(
+                name,
+                background=[("pressed", "#8E8E93"), ("active", active)],
+                arrowcolor=[("disabled", trough)],
+            )
 
     def _px(self, value: float) -> int:
         """逻辑像素 -> 按当前显示缩放倍率换算后的物理像素。"""
@@ -478,8 +505,14 @@ class DevEco2APIWindow:
         # 先按内容自然高度撑开初始窗口（不超过工作区），这样默认打开时整页可见；
         # 只有窗口小到装不下内容时，页面才需要滚动。
         self.root.update_idletasks()
-        viewport_w = max(1, width - self.page.scrollbar.winfo_reqwidth())
+        try:
+            scrollbar_w = self.page.scrollbar.winfo_reqwidth()
+        except tk.TclError:
+            scrollbar_w = self._px(14)
+        viewport_w = max(1, width - scrollbar_w)
         self._apply_responsive_layout(viewport_w)
+        self.root.update_idletasks()
+        self.page.refresh_now()
         self.root.update_idletasks()
         content_h = self.page.inner.winfo_reqheight()
         width, height, x, y, _, _ = _compute_window_geometry(
@@ -487,227 +520,324 @@ class DevEco2APIWindow:
         )
         self.root.geometry(f"{width}x{height}+{left + x}+{top + y}")
 
-    def _add_checkbutton(self, parent: tk.Misc, text: str, variable: tk.Variable, command=None) -> ttk.Checkbutton:
-        kwargs = {"text": text, "variable": variable}
-        if command is not None:
-            kwargs["command"] = command
-        cb = ttk.Checkbutton(parent, **kwargs)
-        cb.pack(anchor=tk.W, pady=self._px(2))
-        # ttk.Checkbutton 没有 wraplength 选项，窄窗口下由 _apply_responsive_layout 重新折行。
-        self._checkbutton_specs.append((cb, text))
-        return cb
+    # ---- 新界面：与 macOS SwiftUI 版对齐的卡片式布局 -------------------------
+    def _make_section_header(self, parent: tk.Misc, title: str, icon_name: Optional[str]) -> tuple[tk.Frame, tk.Label]:
+        theme = self.theme
+        c = theme.c
+        bg = c["page_bg"]
+        row = tk.Frame(parent, bg=bg)
+        if icon_name:
+            glyph = theme.icon(icon_name)
+            if glyph:
+                tk.Label(row, text=glyph, font=theme.fonts["icon"], fg="#3A3A3C", bg=bg).pack(
+                    side=tk.LEFT, padx=(0, self._px(5))
+                )
+        label = tk.Label(row, text=title, font=theme.fonts["section"], fg=c["text"], bg=bg)
+        label.pack(side=tk.LEFT)
+        return row, label
+
+    def _make_card(self, parent: tk.Misc) -> Card:
+        card = Card(parent, self.theme, bg=COLORS["page_bg"])
+        card.pack(fill=tk.X, pady=(0, self._px(10)))
+        return card
 
     def _build_ui(self) -> None:
-        bg = self.root.cget("background")
+        theme = self.theme
+        px = self._px
+        c = COLORS
+        bg = c["page_bg"]
+        card_bg = c["card_bg"]
+        self.root.configure(background=bg)
+
         self.page = _ScrollablePage(
             self.root,
             background=bg,
-            wheel_increment=self._px(18),
+            wheel_increment=px(18),
             on_resize=self._apply_responsive_layout,
         )
         self.page.pack(fill=tk.BOTH, expand=True)
 
-        outer = ttk.Frame(self.page.inner, padding=self._px(16))
+        outer = tk.Frame(self.page.inner, bg=bg)
         outer.pack(fill=tk.BOTH, expand=True)
         self.outer = outer
+        content = tk.Frame(outer, bg=bg)
+        content.pack(fill=tk.BOTH, expand=True, padx=px(18), pady=px(12))
+        self._content = content
 
-        # Header + power toggle
-        header = ttk.Frame(outer)
-        header.pack(fill=tk.X, pady=(0, self._px(12)))
+        # ---- Header：标题 + 状态胶囊 + 副标题；右侧是 macOS 风格的大号开关 ----
+        header = tk.Frame(content, bg=bg)
+        header.pack(fill=tk.X, pady=(0, px(10)))
         header.columnconfigure(0, weight=1)
         self._header = header
-
-        self._title_box = ttk.Frame(header)
-        top_line = ttk.Frame(self._title_box)
-        top_line.pack(anchor=tk.W)
-        ttk.Label(top_line, text="DevEco2API", style="Title.TLabel").pack(side=tk.LEFT)
-        self.lbl_badge = tk.Label(
-            top_line,
-            textvariable=self.var_status,
-            font=("Microsoft YaHei UI" if sys.platform == "win32" else "PingFang SC", 9, "bold"),
-            fg="#666666",
-            bg="#e5e7eb",
-            padx=self._px(8),
-            pady=self._px(2),
-        )
-        self.lbl_badge.pack(side=tk.LEFT, padx=(self._px(10), 0))
-
-        self._subtitle = ttk.Label(
-            self._title_box,
+        title_box = tk.Frame(header, bg=bg)
+        self._title_box = title_box
+        title_box.grid(row=0, column=0, sticky="nw")
+        title_row = tk.Frame(title_box, bg=bg)
+        self._title_row = title_row
+        title_row.pack(anchor=tk.W)
+        tk.Label(title_row, text="DevEco2API", font=theme.fonts["title"], fg=c["text"], bg=bg).pack(side=tk.LEFT)
+        self.badge = StatusBadge(title_row, theme, bg=bg)
+        self.badge.pack(side=tk.LEFT, padx=(px(10), 0))
+        self._subtitle = tk.Label(
+            title_box,
             text="Anthropic & OpenAI 本地网关 · 适配 ccswitch / Claude Code",
-            style="Sub.TLabel",
+            font=theme.fonts["caption"],
+            fg=c["secondary"],
+            bg=bg,
             justify=tk.LEFT,
+            anchor="w",
         )
-        self._subtitle.pack(anchor=tk.W, pady=(self._px(3), 0))
+        self._subtitle.pack(anchor=tk.W, pady=(px(4), 0))
+        self.sw_power = Switch(header, theme, self.var_power, command=self._on_power_switch, bg=bg)
+        self.sw_power.grid(row=0, column=1, sticky="e", padx=(px(10), 0))
 
-        self.btn_power = ttk.Button(header, text="开启服务", width=12, command=self.toggle_server)
-        # 初始按宽布局摆放，_apply_responsive_layout 负责窄窗口下切换为上下排布。
-        self._title_box.grid(row=0, column=0, sticky="ew")
-        self.btn_power.grid(row=0, column=1, sticky="e", padx=(self._px(8), 0))
+        # ---- ccswitch 连接信息 ----
+        conn_header, _ = self._make_section_header(content, "ccswitch 连接信息", "link")
+        conn_header.pack(anchor=tk.W, padx=px(4), pady=(0, px(6)))
+        conn_card = self._make_card(content)
+        self._conn_card = conn_card
+        conn = conn_card.body
+        conn.columnconfigure(0, weight=1)
 
-        # ccswitch Connection Card
-        conn = ttk.Labelframe(outer, text="ccswitch 连接信息", style="Section.TLabelframe", padding=self._px(12))
-        conn.pack(fill=tk.X, pady=(0, self._px(10)))
-        self._conn = conn
-
-        mode_row = ttk.Frame(conn)
-        mode_row.pack(fill=tk.X, pady=(0, self._px(8)))
+        mode_row = tk.Frame(conn, bg=card_bg)
+        mode_row.pack(fill=tk.X, pady=(0, px(8)))
+        mode_row.columnconfigure(0, weight=1)
         self._mode_row = mode_row
-        mode_row.columnconfigure(1, weight=1)
-        self._mode_label = ttk.Label(mode_row, text="兼容协议", style="Sub.TLabel")
-        self._radio_anthropic = ttk.Radiobutton(
-            mode_row,
-            text="Anthropic 兼容",
-            value="anthropic",
-            variable=self.var_protocol_mode,
-            command=self._on_protocol_mode_change,
-        )
-        self._radio_openai = ttk.Radiobutton(
-            mode_row,
-            text="OpenAI 兼容（带 /v1）",
-            value="openai",
-            variable=self.var_protocol_mode,
-            command=self._on_protocol_mode_change,
+        self._mode_label = tk.Label(
+            mode_row, text="兼容协议", font=theme.fonts["caption"], fg=c["secondary"], bg=card_bg,
         )
         self._mode_label.grid(row=0, column=0, sticky="w")
-        self._radio_anthropic.grid(row=0, column=2, sticky="e")
-        self._radio_openai.grid(row=0, column=3, sticky="e", padx=(self._px(10), 0))
+        self.seg_protocol = SegmentedControl(
+            mode_row,
+            theme,
+            [
+                ("anthropic", "Anthropic 兼容", "Anthropic 兼容"),
+                ("openai", "OpenAI 兼容（带 /v1）", "OpenAI 兼容"),
+            ],
+            self.var_protocol_mode,
+            command=self._on_protocol_mode_change,
+            bg=card_bg,
+        )
+        self.seg_protocol.grid(row=0, column=1, sticky="e")
 
-        self._url_label = ttk.Label(conn, textvariable=self.var_url_label, style="Sub.TLabel", justify=tk.LEFT)
-        self._url_label.pack(anchor=tk.W)
-        row_url = ttk.Frame(conn)
-        row_url.pack(fill=tk.X, pady=(self._px(3), self._px(8)))
+        self._url_label = tk.Label(
+            conn,
+            textvariable=self.var_url_label,
+            font=theme.fonts["caption"],
+            fg=c["secondary"],
+            bg=card_bg,
+            justify=tk.LEFT,
+            anchor="w",
+        )
+        self._url_label.pack(fill=tk.X, pady=(0, px(4)))
+        row_url = tk.Frame(conn, bg=card_bg)
+        row_url.pack(fill=tk.X, pady=(0, px(8)))
         row_url.columnconfigure(0, weight=1)
-        ent_url = ttk.Entry(row_url, textvariable=self.var_base_url, state="readonly", font=("Consolas", 10), width=1)
-        ent_url.grid(row=0, column=0, sticky="ew", padx=(0, self._px(6)))
-        self.btn_copy_url = ttk.Button(
-            row_url, text="复制", width=8, command=lambda: self._copy(self.var_base_url.get(), self.btn_copy_url)
+        self.ed_url = LineEdit(row_url, theme, self.var_base_url, bg=card_bg, font_key="mono", readonly=True)
+        self.ed_url.grid(row=0, column=0, sticky="ew", padx=(0, px(8)))
+        self.btn_copy_url = UIButton(
+            row_url, theme, "复制",
+            lambda: self._copy(self.var_base_url.get(), self.btn_copy_url),
+            icon="copy", min_width=62, bg=card_bg,
         )
         self.btn_copy_url.grid(row=0, column=1, sticky="e")
 
-        self._key_label = ttk.Label(
-            conn, text="API Key（x-api-key / Bearer 通用）", style="Sub.TLabel", justify=tk.LEFT
+        self._key_label = tk.Label(
+            conn,
+            text="API Key（x-api-key / Bearer 通用）",
+            font=theme.fonts["caption"],
+            fg=c["secondary"],
+            bg=card_bg,
+            justify=tk.LEFT,
+            anchor="w",
         )
-        self._key_label.pack(anchor=tk.W)
-        row_key = ttk.Frame(conn)
-        row_key.pack(fill=tk.X, pady=(self._px(3), self._px(8)))
+        self._key_label.pack(fill=tk.X, pady=(0, px(4)))
+        row_key = tk.Frame(conn, bg=card_bg)
+        row_key.pack(fill=tk.X, pady=(0, px(8)))
         row_key.columnconfigure(0, weight=1)
-        ttk.Entry(row_key, textvariable=self.var_api_key, font=("Consolas", 10), width=1).grid(
-            row=0, column=0, sticky="ew", padx=(0, self._px(6))
+        self.ed_api_key = LineEdit(row_key, theme, self.var_api_key, bg=card_bg, font_key="mono")
+        self.ed_api_key.grid(row=0, column=0, sticky="ew", padx=(0, px(8)))
+        self.btn_copy_key = UIButton(
+            row_key, theme, "复制",
+            lambda: self._copy(self.var_api_key.get(), self.btn_copy_key),
+            icon="copy", min_width=62, bg=card_bg,
         )
-        self.btn_copy_key = ttk.Button(
-            row_key, text="复制", width=8, command=lambda: self._copy(self.var_api_key.get(), self.btn_copy_key)
-        )
-        self.btn_copy_key.grid(row=0, column=2, sticky="e")
-        ttk.Button(row_key, text="随机", width=6, command=self._regenerate_api_key).grid(
-            row=0, column=1, sticky="e", padx=(0, self._px(4))
-        )
+        self.btn_copy_key.grid(row=0, column=1, sticky="e", padx=(0, px(6)))
+        self.btn_random = UIButton(row_key, theme, "随机", self._regenerate_api_key, min_width=52, bg=card_bg)
+        self.btn_random.grid(row=0, column=2, sticky="e")
 
-        model_hdr = ttk.Frame(conn)
+        model_hdr = tk.Frame(conn, bg=card_bg)
         model_hdr.pack(fill=tk.X)
         model_hdr.columnconfigure(0, weight=1)
-        self._model_hdr = model_hdr
-        self._model_label = ttk.Label(
-            model_hdr, text="默认模型（用于 claude-* 自动映射）", style="Sub.TLabel", justify=tk.LEFT
+        self._model_label = tk.Label(
+            model_hdr,
+            text="默认模型（用于 claude-* 自动映射）",
+            font=theme.fonts["caption"],
+            fg=c["secondary"],
+            bg=card_bg,
+            justify=tk.LEFT,
+            anchor="w",
         )
         self._model_label.grid(row=0, column=0, sticky="w")
-        self._model_refresh_btn = ttk.Button(model_hdr, text="刷新上游模型", command=self.fetch_models_async)
-        self._model_refresh_btn.grid(row=0, column=1, sticky="e", padx=(self._px(8), 0))
-
-        row_model = ttk.Frame(conn)
-        row_model.pack(fill=tk.X, pady=(self._px(3), self._px(6)))
+        self.btn_refresh_models = UIButton(
+            model_hdr, theme, "刷新上游模型", self.fetch_models_async, style="link", bg=card_bg, pad_x=4,
+        )
+        self.btn_refresh_models.grid(row=0, column=1, sticky="e", padx=(px(6), 0))
+        row_model = tk.Frame(conn, bg=card_bg)
+        row_model.pack(fill=tk.X, pady=(px(4), px(8)))
         row_model.columnconfigure(0, weight=1)
-        self.cmb_model = ttk.Combobox(
-            row_model,
-            textvariable=self.var_model,
-            values=self._available_models,
-            font=("Consolas", 10),
-            width=1,
+        self._model_row = row_model
+        self.ed_model = LineEdit(row_model, theme, self.var_model, bg=card_bg, font_key="mono")
+        self.ed_model.grid(row=0, column=0, sticky="ew", padx=(0, px(8)))
+        self.btn_model_dropdown = UIButton(
+            row_model, theme, "", self._show_models_menu, icon="chevron_down", min_width=26, bg=card_bg, pad_x=7,
         )
-        self.cmb_model.grid(row=0, column=0, sticky="ew", padx=(0, self._px(6)))
-        self.btn_copy_model = ttk.Button(
-            row_model, text="复制", width=8, command=lambda: self._copy(self.var_model.get(), self.btn_copy_model)
+        self.btn_copy_model = UIButton(
+            row_model, theme, "复制",
+            lambda: self._copy(self.var_model.get(), self.btn_copy_model),
+            icon="copy", min_width=62, bg=card_bg,
         )
-        self.btn_copy_model.grid(row=0, column=1, sticky="e")
+        self.btn_copy_model.grid(row=0, column=2, sticky="e")
+        self._model_dropdown_visible = False
+        self._model_menu: Optional[tk.Menu] = None
 
-        self._hint_label = ttk.Label(
+        self._hint_label = tk.Label(
             conn,
             textvariable=self.var_protocol_hint,
-            style="Sub.TLabel",
+            font=theme.fonts["caption2"],
+            fg=c["secondary"],
+            bg=card_bg,
             justify=tk.LEFT,
+            anchor="w",
         )
-        self._hint_label.pack(anchor=tk.W, pady=(self._px(2), 0))
+        self._hint_label.pack(fill=tk.X, pady=(px(2), 0))
 
-        # Huawei Account Card
-        acc = ttk.Labelframe(outer, text="华为账号", style="Section.TLabelframe", padding=self._px(12))
-        acc.pack(fill=tk.X, pady=(0, self._px(10)))
+        # ---- 华为账号 ----
+        acc_header, _ = self._make_section_header(content, "华为账号", "person")
+        acc_header.pack(anchor=tk.W, padx=px(4), pady=(0, px(6)))
+        acc_card = self._make_card(content)
+        self._acc_card = acc_card
+        acc = acc_card.body
         acc.columnconfigure(0, weight=1)
-        self._acc = acc
-
-        self._acc_left = ttk.Frame(acc)
-        self._acc_left.columnconfigure(0, weight=1)
-        self.lbl_account = ttk.Label(self._acc_left, textvariable=self.var_account, justify=tk.LEFT)
-        self.lbl_account.grid(row=0, column=0, sticky="w")
-        self._req_count_label = ttk.Label(
-            self._acc_left, textvariable=self.var_req_count, style="Sub.TLabel", justify=tk.LEFT
-        )
-        self._req_count_label.grid(row=1, column=0, sticky="w")
+        self._acc_left = tk.Frame(acc, bg=card_bg)
+        self._acc_left.columnconfigure(1, weight=1)
         self._acc_left.grid(row=0, column=0, sticky="ew")
-        self.btn_login = ttk.Button(acc, text="登录华为账号", width=14, command=self.start_login_async)
-        self.btn_login.grid(row=0, column=1, sticky="e", padx=(self._px(8), 0))
+        self.lbl_account_icon = tk.Label(
+            self._acc_left,
+            text=theme.icon("warning") or "⚠",
+            font=theme.fonts["icon_button"],
+            fg=c["orange"],
+            bg=card_bg,
+        )
+        self.lbl_account_icon.grid(row=0, column=0, sticky="nw", padx=(0, px(6)), pady=(px(1), 0))
+        self.lbl_account = tk.Label(
+            self._acc_left,
+            textvariable=self.var_account,
+            font=theme.fonts["body_bold"],
+            fg=c["orange"],
+            bg=card_bg,
+            justify=tk.LEFT,
+            anchor="w",
+        )
+        self.lbl_account.grid(row=0, column=1, sticky="w")
+        self._req_count_label = tk.Label(
+            self._acc_left,
+            textvariable=self.var_req_count,
+            font=theme.fonts["caption2"],
+            fg=c["secondary"],
+            bg=card_bg,
+            justify=tk.LEFT,
+            anchor="w",
+        )
+        self._req_count_label.grid(row=1, column=1, sticky="w", pady=(px(2), 0))
+        self.btn_login = UIButton(
+            acc, theme, "登录华为账号", self.start_login_async,
+            style="prominent", min_width=116, bg=card_bg,
+        )
+        self.btn_login.grid(row=0, column=1, sticky="e", padx=(px(10), 0))
 
-        # Settings Card
-        st = ttk.Labelframe(outer, text="代理设置", style="Section.TLabelframe", padding=self._px(12))
-        st.pack(fill=tk.X, pady=(0, self._px(10)))
-        self._st = st
-
-        row_port = ttk.Frame(st)
-        row_port.pack(fill=tk.X, pady=(0, self._px(6)))
+        # ---- 代理设置 ----
+        st_header, _ = self._make_section_header(content, "代理设置", "settings")
+        st_header.pack(anchor=tk.W, padx=px(4), pady=(0, px(6)))
+        st_card = self._make_card(content)
+        self._st_card = st_card
+        st = st_card.body
+        st.columnconfigure(0, weight=1)
+        row_port = tk.Frame(st, bg=card_bg)
+        row_port.pack(fill=tk.X, pady=(0, px(4)))
         row_port.columnconfigure(0, weight=1)
-        ttk.Label(row_port, text="监听端口").grid(row=0, column=0, sticky="w")
-        ttk.Entry(row_port, textvariable=self.var_port, width=10, font=("Consolas", 10)).grid(
-            row=0, column=1, sticky="e"
+        tk.Label(row_port, text="监听端口", font=theme.fonts["body"], fg=c["text"], bg=card_bg).grid(
+            row=0, column=0, sticky="w"
+        )
+        self.ed_port = LineEdit(row_port, theme, self.var_port, bg=card_bg, font_key="mono", justify="right", width=52)
+        self.ed_port.grid(row=0, column=1, sticky="e")
+
+        self.cb_session_reuse = CheckBox(
+            st, theme, "会话复用（防 5 次/分限流，推荐开启）", self.var_session_reuse, bg=card_bg,
+        )
+        self.cb_session_reuse.pack(anchor=tk.W, pady=px(4))
+        self.cb_auto_map = CheckBox(
+            st, theme, "自动映射 claude-* 模型名到默认模型", self.var_auto_map, bg=card_bg,
+        )
+        self.cb_auto_map.pack(anchor=tk.W, pady=px(4))
+        self.cb_pass_through_images = CheckBox(
+            st, theme, "图片模态透传（绕过白名单，直接发图给上游）", self.var_pass_through_images, bg=card_bg,
+        )
+        self.cb_pass_through_images.pack(anchor=tk.W, pady=px(4))
+        self.cb_auto_start = CheckBox(
+            st, theme, "打开软件时自动启动服务", self.var_auto_start, command=self._save_auto_start, bg=card_bg,
+        )
+        self.cb_auto_start.pack(anchor=tk.W, pady=px(4))
+        self.cb_launch_at_login = CheckBox(
+            st, theme, "开机自动启动（Windows 启动项）", self.var_launch_at_login,
+            command=self._on_toggle_launch_at_login, bg=card_bg,
+        )
+        self.cb_launch_at_login.pack(anchor=tk.W, pady=px(4))
+        self._checkboxes = (
+            self.cb_session_reuse,
+            self.cb_auto_map,
+            self.cb_pass_through_images,
+            self.cb_auto_start,
+            self.cb_launch_at_login,
         )
 
-        self._add_checkbutton(st, "会话复用（防 5 次/分限流，推荐开启）", self.var_session_reuse)
-        self._add_checkbutton(st, "自动映射 claude-* 模型名到默认模型", self.var_auto_map)
-        self._add_checkbutton(st, "图片模态透传（绕过白名单，直接发图给上游）", self.var_pass_through_images)
-        self._add_checkbutton(st, "打开软件时自动启动服务", self.var_auto_start, command=self._save_auto_start)
-        self._add_checkbutton(
-            st,
-            "开机自动启动（Windows 启动项）",
-            self.var_launch_at_login,
-            command=self._on_toggle_launch_at_login,
+        row_save = tk.Frame(st, bg=card_bg)
+        row_save.pack(fill=tk.X, pady=(px(6), 0))
+        self.btn_save = UIButton(row_save, theme, "保存并重启服务", self.save_and_restart, bg=card_bg, min_width=124)
+        self.btn_save.pack(side=tk.RIGHT)
+
+        # ---- 运行日志（可折叠的 DisclosureGroup：箭头 + 终端图标 + 标题）----
+        log_header = tk.Frame(content, bg=bg, cursor="hand2")
+        log_header.pack(anchor=tk.W, padx=px(4), pady=(0, px(6)))
+        self._log_header = log_header
+        self._log_chevron = tk.Label(
+            log_header, text=theme.icon("chevron_down") or "▾", font=theme.fonts["icon"],
+            fg=c["secondary"], bg=bg,
         )
+        self._log_chevron.pack(side=tk.LEFT, padx=(0, px(5)))
+        log_icon_glyph = theme.icon("terminal")
+        self._log_icon = None
+        if log_icon_glyph:
+            self._log_icon = tk.Label(log_header, text=log_icon_glyph, font=theme.fonts["icon"], fg="#3A3A3C", bg=bg)
+            self._log_icon.pack(side=tk.LEFT, padx=(0, px(5)))
+        self._log_title = tk.Label(log_header, text="运行日志", font=theme.fonts["section"], fg=c["text"], bg=bg)
+        self._log_title.pack(side=tk.LEFT)
+        for widget in (log_header, self._log_chevron, self._log_title, self._log_icon):
+            if widget is not None:
+                widget.bind("<Button-1>", self._toggle_logs, add="+")
 
-        row_save = ttk.Frame(st)
-        row_save.pack(fill=tk.X, pady=(self._px(8), 0))
-        ttk.Button(row_save, text="保存并重启服务", command=self.save_and_restart).pack(side=tk.RIGHT)
-
-        # Log Pane
-        log_frame = ttk.Labelframe(outer, text="运行日志", style="Section.TLabelframe", padding=self._px(8))
-        log_frame.pack(fill=tk.BOTH, expand=True)
-        self._log_frame = log_frame
-
-        self.log_body = ttk.Frame(log_frame)
-        self.log_body.pack(fill=tk.BOTH, expand=True)
-        self.log_body.columnconfigure(0, weight=1)
-        self.log_body.rowconfigure(0, weight=1)
-        self.txt_log = tk.Text(
-            self.log_body,
-            height=8,
-            width=1,
-            font=("Consolas", 9),
-            state=tk.DISABLED,
-            wrap=tk.WORD,
-            undo=False,
-        )
-        self.txt_log.grid(row=0, column=0, sticky="nsew")
-        self.log_scroll = ttk.Scrollbar(self.log_body, orient=tk.VERTICAL, command=self.txt_log.yview)
-        self.log_scroll.grid(row=0, column=1, sticky="ns")
-        self.txt_log.configure(yscrollcommand=self.log_scroll.set)
-
-        ttk.Button(log_frame, text="清空日志", command=self.clear_log).pack(anchor=tk.E, pady=(self._px(4), 0))
+        self._log_expand = tk.Frame(content, bg=bg)
+        self._log_expand.pack(fill=tk.X)
+        self.log_view = LogView(self._log_expand, theme, bg=bg, height=136)
+        self.log_view.pack(fill=tk.X)
+        self.log_body = self.log_view.inner
+        self.txt_log = self.log_view.text
+        self._log_scrollbar = self.log_view.scrollbar
+        row_clear = tk.Frame(self._log_expand, bg=bg)
+        row_clear.pack(fill=tk.X, pady=(px(4), 0))
+        self.btn_clear_log = UIButton(row_clear, theme, "清空日志", self.clear_log, style="link", bg=bg, pad_x=4)
+        self.btn_clear_log.pack(side=tk.RIGHT)
+        self._logs_expanded = True
 
         # 统一的鼠标滚轮分发：指针在日志区时先滚日志、到边界后继续滚整页；其余位置滚整页。
         self._bind_wheel_tree(self.page)
@@ -798,101 +928,106 @@ class DevEco2APIWindow:
             self._apply_responsive_layout(self._last_viewport_width)
         self.page.schedule_refresh()
 
-    def _reflow_mode_row(self, compact: bool) -> None:
-        for widget in (self._mode_label, self._radio_anthropic, self._radio_openai):
-            widget.grid_forget()
-        if compact:
-            self._mode_row.columnconfigure(1, weight=0)
-            self._mode_label.grid(row=0, column=0, sticky="w", pady=(0, self._px(4)))
-            self._radio_anthropic.grid(row=1, column=0, sticky="w")
-            self._radio_openai.grid(row=2, column=0, sticky="w")
+    def _toggle_logs(self, _event: Optional[tk.Event] = None) -> None:
+        self._logs_expanded = not self._logs_expanded
+        if self._logs_expanded:
+            self._log_expand.pack(fill=tk.X, after=self._log_header)
+            glyph = self.theme.icon("chevron_down") or "▾"
         else:
-            self._mode_row.columnconfigure(1, weight=1)
-            self._mode_label.grid(row=0, column=0, sticky="w")
-            self._radio_anthropic.grid(row=0, column=2, sticky="e")
-            self._radio_openai.grid(row=0, column=3, sticky="e", padx=(self._px(10), 0))
-
-    def _reflow_model_header(self, compact: bool) -> None:
-        self._model_label.grid_forget()
-        self._model_refresh_btn.grid_forget()
-        if compact:
-            self._model_label.grid(row=0, column=0, sticky="w")
-            self._model_refresh_btn.grid(row=1, column=0, sticky="e", pady=(self._px(6), 0))
-        else:
-            self._model_label.grid(row=0, column=0, sticky="w")
-            self._model_refresh_btn.grid(row=0, column=1, sticky="e", padx=(self._px(8), 0))
-
-    def _reflow_account(self, compact: bool) -> None:
-        self._acc_left.grid_forget()
-        self.btn_login.grid_forget()
-        if compact:
-            self._acc_left.grid(row=0, column=0, sticky="ew")
-            self.btn_login.grid(row=1, column=0, sticky="ew", pady=(self._px(8), 0))
-        else:
-            self._acc_left.grid(row=0, column=0, sticky="ew")
-            self.btn_login.grid(row=0, column=1, sticky="e", padx=(self._px(8), 0))
+            self._log_expand.pack_forget()
+            glyph = self.theme.icon("chevron_right") or "▸"
+        self._log_chevron.configure(text=glyph)
+        self.page.schedule_refresh()
 
     def _apply_responsive_layout(self, viewport_width: int) -> None:
-        """根据滚动视口宽度调整换行/堆叠，确保所有控件始终落在视口内。"""
+        """根据滚动视口宽度调整换行 / 堆叠，确保所有控件始终落在视口内。"""
         viewport_width = int(viewport_width)
         if viewport_width <= 1:
             return
         self._last_viewport_width = viewport_width
-        content_w = max(self._px(100), viewport_width - self._px(32))
-        card_w = max(self._px(80), content_w - self._px(28))
+        px = self._px
+        content_w = max(px(100), viewport_width - px(36))
+        # Card 左右各 12 逻辑像素内边距
+        card_w = max(px(100), content_w - px(24))
 
-        header_compact = viewport_width < self._px(430)
-        if header_compact != self._header_compact:
-            self._header_compact = header_compact
-            if header_compact:
-                self._title_box.grid_configure(row=0, column=0, sticky="ew")
-                self.btn_power.grid_configure(
-                    row=1, column=0, sticky="ew", pady=(self._px(8), 0), padx=0
-                )
+        # Header：标题 + 开关同行；极窄窗口放不下时把开关移到标题下方并右对齐
+        try:
+            switch_w = self.sw_power.winfo_reqwidth()
+        except tk.TclError:
+            switch_w = px(50)
+        title_w = self._title_row.winfo_reqwidth()
+        header_stacked = content_w < title_w + switch_w + px(10) + px(2)
+        if header_stacked != getattr(self, "_header_stacked", None):
+            self._header_stacked = header_stacked
+            self._title_box.grid_forget()
+            self.sw_power.grid_forget()
+            if header_stacked:
+                self._title_box.grid(row=0, column=0, columnspan=2, sticky="w")
+                self.sw_power.grid(row=1, column=0, columnspan=2, sticky="e", pady=(px(4), 0), padx=0)
             else:
-                self._title_box.grid_configure(row=0, column=0, sticky="ew")
-                self.btn_power.grid_configure(
-                    row=0, column=1, sticky="e", pady=0, padx=(self._px(8), 0)
-                )
-        if header_compact:
+                self._title_box.grid(row=0, column=0, columnspan=1, sticky="nw")
+                self.sw_power.grid(row=0, column=1, sticky="e", padx=(px(10), 0), pady=0)
+        if header_stacked:
             subtitle_w = content_w
         else:
-            try:
-                button_w = self.btn_power.winfo_reqwidth()
-            except tk.TclError:
-                button_w = self._px(96)
-            subtitle_w = max(self._px(120), content_w - button_w - self._px(8))
+            subtitle_w = max(px(110), content_w - switch_w - px(10))
         self._subtitle.configure(wraplength=subtitle_w)
 
-        cards_compact = viewport_width < self._px(520)
-        if cards_compact != self._cards_compact:
-            self._cards_compact = cards_compact
-            self._reflow_mode_row(cards_compact)
-            self._reflow_model_header(cards_compact)
-            self._reflow_account(cards_compact)
+        # 协议分段选择器：优先与“兼容协议”标签并排；并排放不下时先让控件改用短标签，
+        # 仍放不下才把标签挪到分段控件上方。分段控件的可用宽度必须扣掉同一行的标签宽度。
+        label_w = self._mode_label.winfo_reqwidth()
+        gap = px(8)
+        side_available = max(px(60), card_w - label_w - gap)
+        if self.seg_protocol.normal_width() <= side_available:
+            side_width = self.seg_protocol.normal_width()
+        else:
+            side_width = self.seg_protocol.compact_width()
+        stacked = (label_w + gap + side_width) > card_w
+        if stacked != getattr(self, "_mode_stacked", None):
+            self._mode_stacked = stacked
+            self._mode_label.grid_forget()
+            self.seg_protocol.grid_forget()
+            if stacked:
+                self._mode_label.grid(row=0, column=0, sticky="w")
+                self.seg_protocol.grid(row=1, column=0, sticky="w", pady=(px(6), 0))
+            else:
+                self._mode_label.grid(row=0, column=0, sticky="w")
+                self.seg_protocol.grid(row=0, column=1, sticky="e")
+        self.seg_protocol.set_available_width(card_w if stacked else side_available)
 
-        for label in (self._hint_label, self._url_label, self._key_label):
+        for label in (self._url_label, self._key_label, self._hint_label):
             label.configure(wraplength=card_w)
-        if cards_compact:
-            self.lbl_account.configure(wraplength=card_w)
-            self._req_count_label.configure(wraplength=card_w)
-            self._model_label.configure(wraplength=card_w)
+        try:
+            refresh_w = self.btn_refresh_models.winfo_reqwidth()
+        except tk.TclError:
+            refresh_w = px(96)
+        self._model_label.configure(wraplength=max(px(70), card_w - refresh_w - px(8)))
+
+        # 账号卡片：窄到放不下状态文字 + 按钮时，按钮换到下一行并拉满
+        acc_stacked = card_w < px(260)
+        if acc_stacked != getattr(self, "_acc_stacked", None):
+            self._acc_stacked = acc_stacked
+            self._acc_left.grid_forget()
+            self.btn_login.grid_forget()
+            if acc_stacked:
+                self._acc_left.grid(row=0, column=0, sticky="ew")
+                self.btn_login.grid(row=1, column=0, sticky="ew", pady=(px(8), 0), padx=0)
+            else:
+                self._acc_left.grid(row=0, column=0, sticky="ew")
+                self.btn_login.grid(row=0, column=1, sticky="e", padx=(px(10), 0))
+        if acc_stacked:
+            wrap = max(px(60), card_w - px(28))
         else:
             try:
                 login_w = self.btn_login.winfo_reqwidth()
-                refresh_w = self._model_refresh_btn.winfo_reqwidth()
             except tk.TclError:
-                login_w = refresh_w = self._px(96)
-            account_w = max(self._px(120), card_w - login_w - self._px(8))
-            self.lbl_account.configure(wraplength=account_w)
-            self._req_count_label.configure(wraplength=account_w)
-            self._model_label.configure(wraplength=max(self._px(120), card_w - refresh_w - self._px(8)))
+                login_w = px(116)
+            wrap = max(px(60), card_w - login_w - px(10) - px(28))
+        self.lbl_account.configure(wraplength=wrap)
+        self._req_count_label.configure(wraplength=wrap)
 
-        check_w = max(self._px(80), card_w - self._px(26))
-        for cb, original_text in self._checkbutton_specs:
-            wrapped = _wrap_text_to_width(original_text, self._wrap_font, check_w)
-            if str(cb.cget("text")) != wrapped:
-                cb.configure(text=wrapped)
+        for checkbox in self._checkboxes:
+            checkbox.set_available_width(card_w)
 
         self.page.schedule_refresh()
 
@@ -908,16 +1043,39 @@ class DevEco2APIWindow:
         if self.config.deveco.auth.access_token:
             name = self.config.deveco.auth.user_name or ""
             self.var_account.set(f"已登录：{name}" if name else "已登录华为账号")
-            self.lbl_account.configure(foreground="#15803d")
-            self.btn_login.configure(text="重新登录")
+            self._set_account_style(self.theme.icon("check") or "✓", COLORS["green"])
+            self.btn_login.set_text("重新登录")
         else:
             self.var_account.set("未登录华为账号")
-            self.lbl_account.configure(foreground="#c2410c")
-            self.btn_login.configure(text="登录华为账号")
+            self._set_account_style(self.theme.icon("warning") or "!", COLORS["orange"])
+            self.btn_login.set_text("登录华为账号")
+        # 登录按钮在「登录华为账号 / 重新登录」之间切换时宽度会变，等几何请求刷新后
+        # 重新计算账号文字的折行宽度，避免折行过窄或超出卡片。
+        try:
+            self.root.after_idle(self._relayout_after_account_change)
+        except tk.TclError:
+            pass
+
+    def _relayout_after_account_change(self) -> None:
+        if self._last_viewport_width > 0:
+            self._apply_responsive_layout(self._last_viewport_width)
+            self.page.schedule_refresh()
+
+    def _set_account_style(self, icon: str, color: str) -> None:
+        self.lbl_account_icon.configure(text=icon, fg=color)
+        self.lbl_account.configure(fg=color)
 
     def _set_badge(self, text: str, fg: str, bg: str) -> None:
         self.var_status.set(text)
-        self.lbl_badge.configure(fg=fg, bg=bg)
+        self.badge.set(text, fg, bg)
+        self.var_power.set(text in ("运行中", "启动中"))
+
+    def _sync_power_switch(self) -> None:
+        self.var_power.set(bool(self._is_running or self._is_starting))
+
+    def _on_power_switch(self) -> None:
+        """点击右上角开关：与 macOS 端 Toggle 一致，直接启停服务。"""
+        self.toggle_server()
 
     def append_log(self, text: str) -> None:
         self.txt_log.configure(state=tk.NORMAL)
@@ -930,12 +1088,18 @@ class DevEco2APIWindow:
         self.txt_log.delete("1.0", tk.END)
         self.txt_log.configure(state=tk.DISABLED)
 
-    def _copy(self, value: str, btn: ttk.Button) -> None:
+    def _copy(self, value: str, btn: UIButton) -> None:
         self.root.clipboard_clear()
         self.root.clipboard_append(value)
-        old = btn.cget("text")
-        btn.configure(text="已复制")
-        self.root.after(1500, lambda: btn.configure(text=old))
+        btn.set_text("已复制")
+
+        def _restore() -> None:
+            try:
+                btn.set_text("复制")
+            except tk.TclError:
+                pass
+
+        self.root.after(1500, _restore)
 
     def _regenerate_api_key(self) -> None:
         chars = string.ascii_letters + string.digits
@@ -981,12 +1145,14 @@ class DevEco2APIWindow:
             self.root.after(450, self.start_server)
         else:
             self.start_server()
+        self._sync_power_switch()
 
     def toggle_server(self) -> None:
         if self._is_running or self._is_starting:
             self.stop_server()
         else:
             self.start_server()
+        self._sync_power_switch()
 
     def start_server(self) -> None:
         if self._is_running or self._is_starting:
@@ -995,8 +1161,7 @@ class DevEco2APIWindow:
             return
 
         self._is_starting = True
-        self._set_badge("启动中", "#b45309", "#fef3c7")
-        self.btn_power.configure(text="停止服务")
+        self._set_badge("启动中", COLORS["orange"], COLORS["orange_bg"])
         self.append_log(f"正在启动 DevEco2API ({self._base_url()}) ...")
 
         cfg = self.config
@@ -1033,8 +1198,7 @@ class DevEco2APIWindow:
         if self._uvicorn_server.started:
             self._is_starting = False
             self._is_running = True
-            self._set_badge("运行中", "#15803d", "#dcfce7")
-            self.btn_power.configure(text="停止服务")
+            self._set_badge("运行中", COLORS["green"], COLORS["green_bg"])
             self.append_log(f"服务已就绪: {self._base_url()} (OpenAI & Anthropic)")
             return
         if self._server_thread and self._server_thread.is_alive():
@@ -1046,22 +1210,21 @@ class DevEco2APIWindow:
             self._uvicorn_server.should_exit = True
         self._is_running = False
         self._is_starting = False
-        self._set_badge("已停止", "#666666", "#e5e7eb")
-        self.btn_power.configure(text="开启服务")
+        self._set_badge("已停止", COLORS["secondary"], COLORS["gray_bg"])
 
     def _on_server_stopped(self) -> None:
         self._uvicorn_server = None
         self._is_running = False
         self._is_starting = False
-        self._set_badge("已停止", "#666666", "#e5e7eb")
-        self.btn_power.configure(text="开启服务")
+        self._set_badge("已停止", COLORS["secondary"], COLORS["gray_bg"])
         self.append_log("服务已停止")
 
     def start_login_async(self) -> None:
         if self._is_logging_in:
             return
         self._is_logging_in = True
-        self.btn_login.configure(state=tk.DISABLED, text="登录中...")
+        self.btn_login.set_enabled(False)
+        self.btn_login.set_text("登录中...")
         self.append_log("正在启动华为账号 OAuth 登录，请在浏览器中完成授权...")
 
         def _worker():
@@ -1076,7 +1239,7 @@ class DevEco2APIWindow:
 
     def _on_login_done(self, ok: bool, err: str) -> None:
         self._is_logging_in = False
-        self.btn_login.configure(state=tk.NORMAL)
+        self.btn_login.set_enabled(True)
         self._refresh_account_label()
         if ok:
             self.append_log("华为账号登录成功！")
@@ -1111,8 +1274,52 @@ class DevEco2APIWindow:
             self.append_log(f"拉取模型列表失败: {err}")
             return
         self._available_models = ids
-        self.cmb_model.configure(values=ids)
+        self._rebuild_model_menu()
         self.append_log(f"已获取 {len(ids)} 个可用模型: {', '.join(ids)}")
+
+    def _rebuild_model_menu(self) -> None:
+        """刷新模型下拉菜单；有模型时才显示输入框右侧的下拉箭头按钮（同 macOS 版）。"""
+        old = self._model_menu
+        if old is not None:
+            try:
+                old.destroy()
+            except tk.TclError:
+                pass
+        self._model_menu = None
+        if not self._available_models:
+            return
+        menu = tk.Menu(
+            self.root,
+            tearoff=0,
+            font=self.theme.fonts["body"],
+            bg=COLORS["card_bg"],
+            fg=COLORS["text"],
+            activebackground=COLORS["accent"],
+            activeforeground="#FFFFFF",
+            bd=0,
+            activeborderwidth=0,
+        )
+        for model_id in self._available_models:
+            menu.add_command(label=model_id, command=lambda m=model_id: self.var_model.set(m))
+        self._model_menu = menu
+        if not self._model_dropdown_visible:
+            self._model_dropdown_visible = True
+            self.btn_model_dropdown.grid(row=0, column=1, sticky="e", padx=(0, self._px(8)))
+
+    def _show_models_menu(self) -> None:
+        if not self._available_models or self._model_menu is None:
+            return
+        try:
+            x = self.btn_model_dropdown.winfo_rootx()
+            y = self.btn_model_dropdown.winfo_rooty() + self.btn_model_dropdown.winfo_height()
+            self._model_menu.tk_popup(x, y)
+        except tk.TclError:
+            pass
+        finally:
+            try:
+                self._model_menu.grab_release()
+            except tk.TclError:
+                pass
 
     def _poll_status(self) -> None:
         if self._is_running:
