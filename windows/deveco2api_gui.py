@@ -43,6 +43,25 @@ APP_NAME = "DevEco2API"
 REG_RUN_PATH = r"Software\Microsoft\Windows\CurrentVersion\Run"
 
 
+class _NullStream:
+    """PyInstaller --windowed 模式下 sys.stdout/sys.stderr 为 None，避免 uvicorn/logging 调用 isatty() 崩溃。"""
+
+    def write(self, s: str) -> int:
+        return len(s) if s else 0
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+if sys.stdout is None:
+    sys.stdout = _NullStream()  # type: ignore[assignment]
+if sys.stderr is None:
+    sys.stderr = _NullStream()  # type: ignore[assignment]
+
+
 def _get_config_dir() -> Path:
     if sys.platform == "win32":
         base = os.environ.get("APPDATA") or str(Path.home() / "AppData" / "Roaming")
@@ -493,6 +512,8 @@ class DevEco2APIWindow:
             host=cfg.server.host,
             port=cfg.server.port,
             log_level="warning",
+            log_config=None,
+            access_log=False,
             loop="asyncio",
         )
         server = uvicorn.Server(uv_cfg)
