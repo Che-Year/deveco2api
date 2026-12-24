@@ -17,6 +17,7 @@
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
   </PropertyGroup>
   <ItemGroup>
-    <EmbeddedResource Include="payload.zip" LogicalName="payload.zip" />
+    <EmbeddedResource Include="payload.7z" LogicalName="payload.7z" />
+    <EmbeddedResource Include="7zr.exe" LogicalName="7zr.exe" />
   </ItemGroup>
 </Project>

@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using System.IO.Compression;
 using System.Runtime.InteropServices;
 using System.Security.Cryptography;
 
@@ -7,10 +6,11 @@ namespace DevEco2API.Launcher;
 
 /// <summary>
 /// One-click launcher for the self-contained WinUI 3 build.
-/// The full WinUI 3 distribution (frontend + bundled Python backend) is embedded as payload.zip.
-/// On first launch (or after upgrading) it is extracted once into
-/// %LOCALAPPDATA%\DevEco2API\WinUI3\&lt;payload hash&gt; and then DevEco2API.exe is started.
-/// Later launches reuse the cached extraction and start immediately.
+/// The full WinUI 3 distribution (frontend + bundled Python backend) is embedded as a solid
+/// LZMA2 payload.7z (much smaller than a deflated ZIP). 7zr.exe is embedded too, so the
+/// machine still needs nothing installed. On first launch (or after upgrading), the payload
+/// is extracted once into %LOCALAPPDATA%\DevEco2API\WinUI3\&lt;payload hash&gt; and then
+/// DevEco2API.exe is started. Later launches reuse the cache and start immediately.
 /// </summary>
 internal static class Program
 {
@@ -31,12 +31,22 @@ internal static class Program
         }
     }
 
+    private static Stream OpenResource(System.Reflection.Assembly assembly, string name)
+        => assembly.GetManifestResourceStream(name)
+           ?? throw new InvalidOperationException("安装包损坏：缺少内置 " + name);
+
+    private static void CopyResource(System.Reflection.Assembly assembly, string name, string destination)
+    {
+        using var input = OpenResource(assembly, name);
+        using var output = new FileStream(destination, FileMode.Create, FileAccess.Write, FileShare.None);
+        input.CopyTo(output);
+    }
+
     private static int Run()
     {
         var assembly = typeof(Program).Assembly;
         string payloadHash;
-        using (var hashStream = assembly.GetManifestResourceStream("payload.zip")
-                                ?? throw new InvalidOperationException("安装包损坏：缺少内置 payload.zip"))
+        using (var hashStream = OpenResource(assembly, "payload.7z"))
         {
             payloadHash = Convert.ToHexString(SHA256.HashData(hashStream)).ToLowerInvariant()[..16];
         }
@@ -51,15 +61,46 @@ internal static class Program
         if (!File.Exists(targetExe) || !File.Exists(marker))
         {
             Directory.CreateDirectory(cacheRoot);
-            var tempDir = Path.Combine(cacheRoot, "extract-" + Guid.NewGuid().ToString("N"));
-            Directory.CreateDirectory(tempDir);
+            var tempRoot = Path.Combine(cacheRoot, "extract-" + Guid.NewGuid().ToString("N"));
+            var extractDir = Path.Combine(tempRoot, "app");
+            Directory.CreateDirectory(extractDir);
             try
             {
-                using var payload = assembly.GetManifestResourceStream("payload.zip")
-                                    ?? throw new InvalidOperationException("安装包损坏：缺少内置 payload.zip");
-                using var archive = new ZipArchive(payload, ZipArchiveMode.Read);
-                archive.ExtractToDirectory(tempDir);
-                File.WriteAllText(Path.Combine(tempDir, ".payload-ok"), payloadHash);
+                var sevenZip = Path.Combine(tempRoot, "7zr.exe");
+                var payloadPath = Path.Combine(tempRoot, "payload.7z");
+                CopyResource(assembly, "7zr.exe", sevenZip);
+                CopyResource(assembly, "payload.7z", payloadPath);
+
+                var psi = new ProcessStartInfo
+                {
+                    FileName = sevenZip,
+                    WorkingDirectory = tempRoot,
+                    UseShellExecute = false,
+                    CreateNoWindow = true,
+                    RedirectStandardOutput = true,
+                    RedirectStandardError = true,
+                };
+                foreach (var arg in new[]
+                         {
+                             "x", payloadPath, "-o" + extractDir, "-y", "-bso0", "-bsp0",
+                         })
+                {
+                    psi.ArgumentList.Add(arg);
+                }
+                using var proc = Process.Start(psi)
+                                 ?? throw new InvalidOperationException("无法启动内置解压组件");
+                var stdoutTask = proc.StandardOutput.ReadToEndAsync();
+                var stderrTask = proc.StandardError.ReadToEndAsync();
+                proc.WaitForExit();
+                var stderr = stderrTask.GetAwaiter().GetResult();
+                _ = stdoutTask.GetAwaiter().GetResult();
+                if (proc.ExitCode != 0)
+                {
+                    throw new InvalidOperationException(
+                        $"解压内置安装包失败（退出码 {proc.ExitCode}）：{stderr.Trim()}");
+                }
+
+                File.WriteAllText(Path.Combine(extractDir, ".payload-ok"), payloadHash);
                 if (Directory.Exists(targetDir))
                 {
                     try { Directory.Delete(targetDir, recursive: true); }
@@ -68,7 +109,6 @@ internal static class Program
                         // Another launcher instance may have just finished extracting; use it if valid.
                         if (File.Exists(targetExe) && File.Exists(marker))
                         {
-                            Directory.Delete(tempDir, recursive: true);
                             return Launch(targetExe, targetDir);
                         }
                         throw;
@@ -76,18 +116,20 @@ internal static class Program
                 }
                 try
                 {
-                    Directory.Move(tempDir, targetDir);
+                    Directory.Move(extractDir, targetDir);
                 }
                 catch (IOException)
                 {
                     if (!File.Exists(targetExe) || !File.Exists(marker)) throw;
-                    try { Directory.Delete(tempDir, recursive: true); } catch { }
                 }
             }
             catch
             {
-                try { if (Directory.Exists(tempDir)) Directory.Delete(tempDir, recursive: true); } catch { }
                 throw;
+            }
+            finally
+            {
+                try { if (Directory.Exists(tempRoot)) Directory.Delete(tempRoot, recursive: true); } catch { }
             }
         }
 

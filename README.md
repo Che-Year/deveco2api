@@ -27,12 +27,12 @@
 ![Windows WinUI 3 新版界面](docs/windows-ui-winui3.png)
 
 前往本仓库 [Releases](../../releases/latest) 页面下载：
-- **Windows（WinUI 3，一键启动 EXE，推荐）**：`DevEco2API-WinUI3-OneClick.exe`（**单个 exe，双击即用**，无需解压、无需安装 Python / .NET / Windows App Runtime）
+- **Windows（WinUI 3，一键启动 EXE，推荐）**：`DevEco2API-WinUI3-OneClick.exe`（约 62 MB，**单个 exe，双击即用**，无需解压、无需安装 Python / .NET / Windows App Runtime）
 - **Windows（WinUI 3，免安装 ZIP）**：`DevEco2API-WinUI3-Windows-x64.zip`（解压后双击 `DevEco2API.exe`）
 - **Windows（旧版 Tkinter）**：`DevEco2API-Windows.exe`（单文件兼容回退，若旧 Release 仍提供）
 - **macOS**：`DevEco2API-macOS.dmg`（若当前 Release 提供；打开后拖入 `Applications`）
 
-> **一键 EXE 说明**：`DevEco2API-WinUI3-OneClick.exe` 内嵌完整 WinUI 3 前端和内置后端。首次双击会解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<版本哈希>\`（约几秒），随后自动启动；之后的启动直接复用缓存、立即打开。配置始终保存在 `%APPDATA%\DevEco2API\config.toml`，与旧版共用。
+> **一键 EXE 说明**：`DevEco2API-WinUI3-OneClick.exe` 内嵌完整 WinUI 3 前端和内置后端（采用 7-Zip LZMA2 固体压缩，并内置 7zr 解压组件，不依赖系统安装 7-Zip）。首次双击会解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<版本哈希>\`（约几秒），随后自动启动；之后的启动直接复用缓存、立即打开。配置始终保存在 `%APPDATA%\DevEco2API\config.toml`，与旧版共用。
 
 ### 配合 ccswitch + Claude Code 使用
 
@@ -125,11 +125,11 @@ powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet
 # 产物：
 #   dist\DevEco2API-WinUI3\                   （解压即用的 WinUI 3 目录）
 #   dist\DevEco2API-WinUI3-Windows-x64.zip    （Release 上传用压缩包）
-#   dist\DevEco2API-WinUI3-OneClick.exe       （单文件一键启动 EXE，内嵌上面的 zip）
+#   dist\DevEco2API-WinUI3-OneClick.exe       （单文件一键启动 EXE，内嵌发布目录的 7z LZMA2 固体压缩载荷）
 #   dist\DevEco2API-Backend\                  （PyInstaller onedir 无头后端，会被放入 zip 的 backend\）
 ```
 
-该脚本先用 PyInstaller 构建无头 Python 后端，再自包含发布 WinUI 3 前端（`WindowsAppSDKSelfContained=true`、`SelfContained=true`），并把后端、图标与使用说明放入发布目录；最终 zip 解压后直接双击 `DevEco2API.exe` 即可，同时会调用 `scripts\build_winui_oneclick.ps1` 生成单文件 `dist\DevEco2API-WinUI3-OneClick.exe`（基于 .NET 单文件裁剪发布，首启解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<hash>` 并自动启动，后续直接复用）。
+该脚本先用 PyInstaller 构建无头 Python 后端，再自包含发布 WinUI 3 前端（仅引用 `Microsoft.WindowsAppSDK.WinUI` 组件包，不再携带未使用的 AI/ML/Widgets/DirectML/ONNX；`WindowsAppSDKSelfContained=true`、`SelfContained=true`），移除未使用的本地化资源与调试文件后把后端、图标与使用说明放入发布目录；最终 zip 解压后直接双击 `DevEco2API.exe` 即可。同时会调用 `scripts\build_winui_oneclick.ps1`（首次自动从 7-zip.org 下载并缓存 7zr.exe 到 `.build-tools\`）生成单文件 `dist\DevEco2API-WinUI3-OneClick.exe`（约 62 MB：内嵌 7z LZMA2 载荷 + .NET 单文件裁剪启动器；首启解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<hash>` 并自动启动，后续直接复用）。
 
 **旧版 Tkinter（单文件 EXE，兼容回退）**：
 

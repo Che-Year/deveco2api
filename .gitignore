@@ -16,6 +16,10 @@ config.toml
 winui/**/bin/
 winui/**/obj/
 winui/DevEco2API.Launcher/payload.zip
+winui/DevEco2API.Launcher/payload.7z
+winui/DevEco2API.Launcher/7zr.exe
+winui/DevEco2API.Launcher/.build-tools/
+/.build-tools/
 
 # macOS
 .DS_Store

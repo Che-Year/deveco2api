@@ -242,7 +242,8 @@
                                     </Grid.ColumnDefinitions>
                                     <TextBlock Text="监听端口" FontSize="14" Foreground="#1B1C1F" VerticalAlignment="Center" />
                                     <TextBox x:Name="PortBox" Grid.Column="1" Width="112" Style="{StaticResource InputStyle}"
-                                             FontFamily="Consolas" TextAlignment="Right" VerticalAlignment="Center"
+                                             Height="40" Padding="12,11,12,0" VerticalContentAlignment="Center"
+                                             HorizontalContentAlignment="Center" FontFamily="Consolas" TextAlignment="Center" VerticalAlignment="Center"
                                              AutomationProperties.Name="监听端口" />
                                 </Grid>
                                 <CheckBox x:Name="SessionReuseCheck" Content="会话复用（防 5 次/分限流，推荐开启）" MinWidth="0" />

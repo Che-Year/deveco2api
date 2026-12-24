@@ -1,5 +1,6 @@
 ﻿param(
     [string]$Dotnet = "dotnet",
+    [string]$SevenZip = "",
     [string]$Configuration = "Release",
     [string]$Runtime = "win-x64",
     [string]$Platform = "x64"
@@ -83,6 +84,18 @@ if (-not (Test-Path (Join-Path $BinDir "App.xbf"))) {
 }
 Copy-Item (Join-Path $BinDir "*") $PublishDir -Recurse -Force
 
+# Drop unused localization satellites (keep en-US + zh-CN) and debugger-only runtime files.
+# They are not needed by the app and noticeably reduce the downloadable payload.
+$KeepLocales = @("zh-CN", "en-US")
+Get-ChildItem $PublishDir -Directory | Where-Object {
+    $_.Name -match '^[a-z]{2,3}-[A-Za-z]{2,4}$' -and ($KeepLocales -notcontains $_.Name)
+} | Remove-Item -Recurse -Force
+foreach ($Name in @("mscordbi.dll", "Microsoft.DiaSymReader.Native.amd64.dll", "mscordaccore.dll")) {
+    $Path = Join-Path $PublishDir $Name
+    if (Test-Path $Path) { Remove-Item -Force $Path }
+}
+Get-ChildItem $PublishDir -Filter "mscordaccore_*.dll" -File -ErrorAction SilentlyContinue | Remove-Item -Force
+
 Write-Host "==> 3/4 Adding bundled backend and docs..."
 $BackendDst = Join-Path $PublishDir "backend"
 if (Test-Path $BackendDst) { Remove-Item -Recurse -Force $BackendDst }
@@ -118,6 +131,6 @@ Write-Host ""
 Write-Host "Done: $ZipPath"
 Write-Host "SHA256: $Hash"
 
-# Also build the single-file one-click EXE wrapping this ZIP.
-& (Join-Path $PSScriptRoot "build_winui_oneclick.ps1") -Dotnet $Dotnet
+# Also build the single-file one-click EXE wrapping a solid LZMA2 payload of the publish folder.
+& (Join-Path $PSScriptRoot "build_winui_oneclick.ps1") -Dotnet $Dotnet -SevenZip $SevenZip
 if ($LASTEXITCODE -ne 0) { throw "One-click EXE build failed (exit $LASTEXITCODE)" }
