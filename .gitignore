@@ -15,6 +15,7 @@ config.toml
 # .NET / WinUI build output
 winui/**/bin/
 winui/**/obj/
+winui/DevEco2API.Launcher/payload.zip
 
 # macOS
 .DS_Store

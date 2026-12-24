@@ -117,3 +117,7 @@ $Hash = (Get-FileHash $ZipPath -Algorithm SHA256).Hash.ToLower()
 Write-Host ""
 Write-Host "Done: $ZipPath"
 Write-Host "SHA256: $Hash"
+
+# Also build the single-file one-click EXE wrapping this ZIP.
+& (Join-Path $PSScriptRoot "build_winui_oneclick.ps1") -Dotnet $Dotnet
+if ($LASTEXITCODE -ne 0) { throw "One-click EXE build failed (exit $LASTEXITCODE)" }

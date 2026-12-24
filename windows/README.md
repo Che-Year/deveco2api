@@ -17,9 +17,10 @@ Windows 版同时包含 **WinUI 3（Windows App SDK）现代界面**（推荐）
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet "C:\Program Files\dotnet\dotnet.exe"
-# 产物：dist\DevEco2API-WinUI3\、dist\DevEco2API-WinUI3-Windows-x64.zip
+# 产物：dist\DevEco2API-WinUI3\、dist\DevEco2API-WinUI3-Windows-x64.zip、dist\DevEco2API-WinUI3-OneClick.exe
 ```
-解压 zip 后直接双击 `DevEco2API.exe`。构建脚本会先打包无头后端，再自包含发布 WinUI 3 前端，并把 `backend\`、图标、使用说明一并放入输出目录。
+解压 zip 后直接双击 `DevEco2API.exe`；或者直接双击单文件 `DevEco2API-WinUI3-OneClick.exe`（内嵌整个发布目录，首次运行解压到 `%LOCALAPPDATA%\DevEco2API\WinUI3\<hash>` 后自动启动，之后的启动复用缓存）。构建脚本会先打包无头后端，再自包含发布 WinUI 3 前端，并把 `backend\`、图标、使用说明一并放入输出目录，最后构建单文件一键启动 EXE。
+只重建单文件 EXE（需先有 zip）：`powershell -ExecutionPolicy Bypass -File scripts\build_winui_oneclick.ps1 -Dotnet "C:\Program Files\dotnet\dotnet.exe"`。
 
 > 说明：`dotnet publish` 对非打包 WinUI 3 项目可能不复制 `App.xbf` / `MainWindow.xbf` / `DevEco2API.pri`；`build_winui_release.ps1` 已用完整 build 输出覆盖 publish 目录来规避此问题。
 
