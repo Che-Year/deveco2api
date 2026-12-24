@@ -1,0 +1,947 @@
+import AppKit
+import Foundation
+import SwiftUI
+
+// MARK: - Models
+
+enum ApiProtocolMode: String, CaseIterable, Identifiable {
+    case anthropic = "anthropic"
+    case openai = "openai"
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .anthropic: return "Anthropic 兼容"
+        case .openai: return "OpenAI 兼容"
+        }
+    }
+
+    var hint: String {
+        switch self {
+        case .anthropic:
+            return "提示：Anthropic 模式不带 /v1，Claude Code / ccswitch 会自动请求 /v1/messages。"
+        case .openai:
+            return "提示：OpenAI 模式已自动补上 /v1，客户端会请求 /v1/chat/completions。"
+        }
+    }
+}
+
+struct AppSettings: Equatable {
+    var host: String = "127.0.0.1"
+    var port: String = "10102"
+    var apiKey: String = "sk-deveco2api"
+    var model: String = "DeepSeek-V4.1-Flash-1017"
+    var sessionReuse: Bool = true
+    var autoMapClaude: Bool = true
+    var autoStart: Bool = true
+    var launchAtLogin: Bool = false
+    var protocolMode: ApiProtocolMode = .anthropic
+}
+
+struct BackendStatus: Decodable {
+    let status: String
+    let logged_in: Bool
+    let user_name: String?
+    let user_id: String?
+    let model: String?
+    let host: String?
+    let port: Int?
+    let session_reuse: Bool?
+    let auto_map_claude_models: Bool?
+    let request_count: Int?
+    let last_model: String?
+    let last_error: String?
+}
+
+struct ModelsResponse: Decodable {
+    struct ModelItem: Decodable {
+        let id: String
+    }
+    let data: [ModelItem]
+}
+
+// MARK: - Controller
+
+@MainActor
+final class ProxyController: ObservableObject {
+    @Published var settings = AppSettings()
+    @Published var isRunning = false
+    @Published var isStarting = false
+    @Published var isLoggingIn = false
+    @Published var loggedIn = false
+    @Published var userName = ""
+    @Published var requestCount = 0
+    @Published var lastError = ""
+    @Published var availableModels: [String] = []
+    @Published var logText = ""
+    @Published var copiedField: String?
+
+    private var serverProcess: Process?
+    private var loginProcess: Process?
+    private var stdoutPipe: Pipe?
+    private var statusTimer: Timer?
+
+    private let appSupportDir: URL
+    private let configURL: URL
+    private let backendDir: URL
+    private let pythonURL: URL
+    private let launchAgentLabel = "com.local.deveco2api.login"
+    private var launchAgentURL: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent("Library/LaunchAgents", isDirectory: true)
+            .appendingPathComponent("\(launchAgentLabel).plist")
+    }
+
+    init() {
+        let fm = FileManager.default
+        let support = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
+            .appendingPathComponent("DevEco2API", isDirectory: true)
+        try? fm.createDirectory(at: support, withIntermediateDirectories: true)
+        self.appSupportDir = support
+        self.configURL = support.appendingPathComponent("config.toml")
+
+        // 优先使用 .app Bundle 内置 backend，其次回退到当前工程目录
+        let resources = Bundle.main.resourceURL
+        let bundledBackend = resources?.appendingPathComponent("backend", isDirectory: true)
+        if let bb = bundledBackend, fm.fileExists(atPath: bb.appendingPathComponent("main.py").path) {
+            self.backendDir = bb
+        } else {
+            self.backendDir = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
+        }
+
+        // 解析 Python 解释器路径：支持记录的 repo venv、bundle 内 venv、或系统 python3
+        var chosenPython = URL(fileURLWithPath: "/usr/bin/python3")
+        let recordedPythonURL: URL? = {
+            guard let pathURL = resources?.appendingPathComponent("python_path.txt"),
+                  let content = try? String(contentsOf: pathURL, encoding: .utf8) else {
+                return nil
+            }
+            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : URL(fileURLWithPath: trimmed)
+        }()
+        let candidates: [URL?] = [
+            recordedPythonURL,
+            backendDir.appendingPathComponent(".venv/bin/python"),
+            URL(fileURLWithPath: "/opt/anaconda3/bin/python3"),
+            URL(fileURLWithPath: "/usr/local/bin/python3"),
+        ]
+        for case let candidate? in candidates {
+            if fm.isExecutableFile(atPath: candidate.path) {
+                chosenPython = candidate
+                break
+            }
+        }
+        self.pythonURL = chosenPython
+
+        loadSettingsFromConfig()
+
+        let autoStartDefault = UserDefaults.standard.object(forKey: "autoStart") as? Bool ?? true
+        settings.autoStart = autoStartDefault
+        if let savedMode = UserDefaults.standard.string(forKey: "protocolMode"),
+           let parsed = ApiProtocolMode(rawValue: savedMode) {
+            settings.protocolMode = parsed
+        }
+        settings.launchAtLogin = FileManager.default.fileExists(atPath: launchAgentURL.path)
+
+        appendLog("工作配置: \(configURL.path)")
+        appendLog("后端目录: \(backendDir.path)")
+        appendLog("Python: \(pythonURL.path)")
+
+        if settings.autoStart {
+            startServer()
+        }
+        startStatusPolling()
+    }
+
+    var baseURL: String {
+        let portStr = settings.port.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hostStr = settings.host.trimmingCharacters(in: .whitespacesAndNewlines)
+        return "http://\(hostStr.isEmpty ? "127.0.0.1" : hostStr):\(portStr.isEmpty ? "10102" : portStr)"
+    }
+
+    var displayBaseURL: String {
+        switch settings.protocolMode {
+        case .anthropic:
+            return baseURL
+        case .openai:
+            return "\(baseURL)/v1"
+        }
+    }
+
+    func setProtocolMode(_ mode: ApiProtocolMode) {
+        settings.protocolMode = mode
+        UserDefaults.standard.set(mode.rawValue, forKey: "protocolMode")
+    }
+
+    var anthropicMessagesURL: String {
+        "\(baseURL)/v1/messages"
+    }
+
+    // MARK: - Config Sync (via Python TOML helper)
+
+    func loadSettingsFromConfig() {
+        let script = """
+        import json, sys, pathlib
+        sys.path.insert(0, sys.argv[1])
+        from deveco2api.config import Config, load_config, save_config
+        p = pathlib.Path(sys.argv[2])
+        if not p.exists():
+            cfg = Config()
+            save_config(cfg, p)
+        else:
+            cfg = load_config(p)
+        print(json.dumps({
+            "host": cfg.server.host,
+            "port": str(cfg.server.port),
+            "api_key": cfg.server.api_key,
+            "model": cfg.deveco.model,
+            "session_reuse": bool(cfg.deveco.session_reuse),
+            "auto_map_claude_models": bool(cfg.deveco.auto_map_claude_models),
+            "logged_in": bool(cfg.deveco.auth.access_token),
+            "user_name": cfg.deveco.auth.user_name or "",
+        }, ensure_ascii=False))
+        """
+        guard let output = runPythonHelper(script: script, args: [backendDir.path, configURL.path]),
+              let data = output.data(using: .utf8),
+              let dict = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
+        else {
+            return
+        }
+        settings.host = (dict["host"] as? String) ?? settings.host
+        settings.port = (dict["port"] as? String) ?? settings.port
+        settings.apiKey = (dict["api_key"] as? String) ?? settings.apiKey
+        settings.model = (dict["model"] as? String) ?? settings.model
+        settings.sessionReuse = (dict["session_reuse"] as? Bool) ?? settings.sessionReuse
+        settings.autoMapClaude = (dict["auto_map_claude_models"] as? Bool) ?? settings.autoMapClaude
+        loggedIn = (dict["logged_in"] as? Bool) ?? false
+        userName = (dict["user_name"] as? String) ?? ""
+    }
+
+    func saveSettingsToConfig() {
+        UserDefaults.standard.set(settings.autoStart, forKey: "autoStart")
+        let portInt = Int(settings.port.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 10102
+        let payload: [String: Any] = [
+            "host": settings.host.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "127.0.0.1" : settings.host.trimmingCharacters(in: .whitespacesAndNewlines),
+            "port": portInt,
+            "api_key": settings.apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            "model": settings.model.trimmingCharacters(in: .whitespacesAndNewlines),
+            "session_reuse": settings.sessionReuse,
+            "auto_map_claude_models": settings.autoMapClaude,
+        ]
+        guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
+              let jsonStr = String(data: jsonData, encoding: .utf8)
+        else { return }
+
+        let script = """
+        import json, sys, pathlib
+        sys.path.insert(0, sys.argv[1])
+        from deveco2api.config import Config, load_config, save_config
+        p = pathlib.Path(sys.argv[2])
+        cfg = load_config(p) if p.exists() else Config()
+        upd = json.loads(sys.argv[3])
+        cfg.server.host = upd["host"]
+        cfg.server.port = int(upd["port"])
+        cfg.server.api_key = upd["api_key"]
+        cfg.deveco.model = upd["model"]
+        cfg.deveco.session_reuse = bool(upd["session_reuse"])
+        cfg.deveco.auto_map_claude_models = bool(upd["auto_map_claude_models"])
+        save_config(cfg, p)
+        print("OK")
+        """
+        _ = runPythonHelper(script: script, args: [backendDir.path, configURL.path, jsonStr])
+        appendLog("配置已保存 (model=\(settings.model), port=\(portInt), session_reuse=\(settings.sessionReuse))")
+    }
+
+    private func runPythonHelper(script: String, args: [String]) -> String? {
+        let proc = Process()
+        proc.executableURL = pythonURL
+        proc.arguments = ["-c", script] + args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        proc.standardOutput = outPipe
+        proc.standardError = errPipe
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            if proc.terminationStatus != 0 {
+                let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+                if let errStr = String(data: errData, encoding: .utf8), !errStr.isEmpty {
+                    appendLog("配置脚本错误: \(errStr.trimmingCharacters(in: .whitespacesAndNewlines))")
+                }
+                return nil
+            }
+            return String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        } catch {
+            appendLog("无法调用 Python: \(error.localizedDescription)")
+            return nil
+        }
+    }
+
+    // MARK: - Server Lifecycle
+
+    func toggleServer(_ shouldRun: Bool) {
+        if shouldRun {
+            startServer()
+        } else {
+            stopServer()
+        }
+    }
+
+    func startServer() {
+        if isRunning || isStarting { return }
+        saveSettingsToConfig()
+        isStarting = true
+        lastError = ""
+
+        let proc = Process()
+        proc.executableURL = pythonURL
+        proc.currentDirectoryURL = backendDir
+        proc.arguments = [
+            "-u",
+            backendDir.appendingPathComponent("main.py").path,
+            "--config", configURL.path,
+            "--lazy-auth",
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        self.stdoutPipe = pipe
+
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor [weak self] in
+                self?.appendLog(line, newline: false)
+            }
+        }
+
+        proc.terminationHandler = { [weak self] p in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.stdoutPipe?.fileHandleForReading.readabilityHandler = nil
+                self.serverProcess = nil
+                self.isRunning = false
+                self.isStarting = false
+                self.appendLog("服务已退出 (code=\(p.terminationStatus))")
+            }
+        }
+
+        do {
+            try proc.run()
+            self.serverProcess = proc
+            appendLog("正在启动 DevEco2API (\(baseURL)) ...")
+            Task {
+                await waitUntilHealthy()
+            }
+        } catch {
+            isStarting = false
+            isRunning = false
+            lastError = error.localizedDescription
+            appendLog("启动失败: \(error.localizedDescription)")
+        }
+    }
+
+    func stopServer() {
+        if let proc = serverProcess, proc.isRunning {
+            appendLog("正在停止服务...")
+            proc.terminate()
+        }
+        serverProcess = nil
+        isRunning = false
+        isStarting = false
+    }
+
+    func restartServer() {
+        stopServer()
+        Task {
+            try? await Task.sleep(nanoseconds: 500_000_000)
+            startServer()
+        }
+    }
+
+    func shutdownForQuit() {
+        statusTimer?.invalidate()
+        loginProcess?.terminate()
+        if let proc = serverProcess, proc.isRunning {
+            proc.terminate()
+            proc.waitUntilExit()
+        }
+    }
+
+    private func waitUntilHealthy() async {
+        for _ in 0..<25 {
+            if serverProcess == nil { break }
+            if await fetchStatus() {
+                isStarting = false
+                isRunning = true
+                appendLog("服务已就绪: \(baseURL)")
+                return
+            }
+            try? await Task.sleep(nanoseconds: 250_000_000)
+        }
+        if serverProcess?.isRunning == true {
+            isStarting = false
+            isRunning = true
+        }
+    }
+
+    // MARK: - Login Flow
+
+    func startHuaweiLogin() {
+        if isLoggingIn { return }
+        saveSettingsToConfig()
+        isLoggingIn = true
+        appendLog("正在启动华为账号 OAuth 登录，请在弹出的浏览器中完成授权...")
+
+        let proc = Process()
+        proc.executableURL = pythonURL
+        proc.currentDirectoryURL = backendDir
+        proc.arguments = [
+            "-u",
+            backendDir.appendingPathComponent("main.py").path,
+            "--config", configURL.path,
+            "--login",
+        ]
+        var env = ProcessInfo.processInfo.environment
+        env["PYTHONUNBUFFERED"] = "1"
+        env["PYTHONIOENCODING"] = "utf-8"
+        proc.environment = env
+
+        let pipe = Pipe()
+        proc.standardOutput = pipe
+        proc.standardError = pipe
+        pipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+            let data = handle.availableData
+            guard !data.isEmpty, let line = String(data: data, encoding: .utf8) else { return }
+            Task { @MainActor [weak self] in
+                self?.appendLog(line, newline: false)
+            }
+        }
+        proc.terminationHandler = { [weak self] p in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                pipe.fileHandleForReading.readabilityHandler = nil
+                self.loginProcess = nil
+                self.isLoggingIn = false
+                if p.terminationStatus == 0 {
+                    self.appendLog("华为账号登录成功！正在重新加载服务...")
+                    self.loadSettingsFromConfig()
+                    if self.isRunning {
+                        self.restartServer()
+                    }
+                } else {
+                    self.appendLog("华为账号登录未完成 (code=\(p.terminationStatus))")
+                }
+            }
+        }
+
+        do {
+            try proc.run()
+            self.loginProcess = proc
+        } catch {
+            isLoggingIn = false
+            appendLog("启动登录流程失败: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Status & Models
+
+    private func startStatusPolling() {
+        statusTimer = Timer.scheduledTimer(withTimeInterval: 3.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.isRunning else { return }
+                _ = await self.fetchStatus()
+            }
+        }
+    }
+
+    @discardableResult
+    func fetchStatus() async -> Bool {
+        guard let url = URL(string: "\(baseURL)/api/status") else { return false }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 2.0
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return false }
+            let st = try JSONDecoder().decode(BackendStatus.self, from: data)
+            loggedIn = st.logged_in
+            userName = st.user_name ?? ""
+            requestCount = st.request_count ?? 0
+            lastError = st.last_error ?? ""
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    func fetchModels() async {
+        guard isRunning else {
+            appendLog("请先开启服务后再拉取模型列表")
+            return
+        }
+        guard let url = URL(string: "\(baseURL)/v1/models") else { return }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 10.0
+        req.setValue("Bearer \(settings.apiKey)", forHTTPHeaderField: "Authorization")
+        req.setValue(settings.apiKey, forHTTPHeaderField: "x-api-key")
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                appendLog("拉取模型列表失败: HTTP \((resp as? HTTPURLResponse)?.statusCode ?? 0)")
+                return
+            }
+            let decoded = try JSONDecoder().decode(ModelsResponse.self, from: data)
+            let ids = decoded.data.map(\.id)
+            availableModels = ids
+            appendLog("已获取 \(ids.count) 个可用模型: \(ids.joined(separator: ", "))")
+        } catch {
+            appendLog("拉取模型列表异常: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Helpers
+
+    func setLaunchAtLogin(_ enabled: Bool) {
+        let fm = FileManager.default
+        let dir = launchAgentURL.deletingLastPathComponent()
+        if enabled {
+            let appPath = Bundle.main.bundlePath
+            let plist: [String: Any] = [
+                "Label": launchAgentLabel,
+                "ProgramArguments": ["/usr/bin/open", "-a", appPath],
+                "RunAtLoad": true,
+            ]
+            do {
+                try fm.createDirectory(at: dir, withIntermediateDirectories: true)
+                let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+                try data.write(to: launchAgentURL, options: .atomic)
+                settings.launchAtLogin = true
+                appendLog("已开启开机自启: \(launchAgentURL.path)")
+            } catch {
+                settings.launchAtLogin = false
+                appendLog("开启开机自启失败: \(error.localizedDescription)")
+            }
+        } else {
+            do {
+                if fm.fileExists(atPath: launchAgentURL.path) {
+                    try fm.removeItem(at: launchAgentURL)
+                }
+                settings.launchAtLogin = false
+                appendLog("已关闭开机自启")
+            } catch {
+                appendLog("关闭开机自启失败: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func copyToClipboard(_ value: String, field: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        copiedField = field
+        Task {
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            if copiedField == field {
+                copiedField = nil
+            }
+        }
+    }
+
+    func regenerateApiKey() {
+        let chars = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        let rand = (0..<24).compactMap { _ in chars.randomElement() }
+        settings.apiKey = "sk-deveco-\(String(rand))"
+        saveSettingsToConfig()
+        if isRunning {
+            restartServer()
+        }
+    }
+
+    func appendLog(_ text: String, newline: Bool = true) {
+        let entry = newline ? "\(text)\n" : text
+        logText += entry
+        if logText.count > 16000 {
+            logText = String(logText.suffix(12000))
+        }
+    }
+
+    func clearLog() {
+        logText = ""
+    }
+}
+
+// MARK: - Views
+
+struct CopyRow: View {
+    let label: String
+    let value: String
+    let fieldKey: String
+    @ObservedObject var controller: ProxyController
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            HStack(spacing: 8) {
+                Text(value)
+                    .font(.system(.body, design: .monospaced))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .textSelection(.enabled)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 6)
+                    .background(Color(nsColor: .textBackgroundColor))
+                    .cornerRadius(6)
+                    .overlay(
+                        RoundedRectangle(cornerRadius: 6)
+                            .stroke(Color.secondary.opacity(0.22), lineWidth: 1)
+                    )
+                Button(action: { controller.copyToClipboard(value, field: fieldKey) }) {
+                    Label(
+                        controller.copiedField == fieldKey ? "已复制" : "复制",
+                        systemImage: controller.copiedField == fieldKey ? "checkmark" : "doc.on.doc"
+                    )
+                    .frame(width: 68)
+                }
+                .buttonStyle(.bordered)
+            }
+        }
+    }
+}
+
+struct ContentView: View {
+    @ObservedObject var controller: ProxyController
+    @State private var showLogs = false
+
+    private var statusColor: Color {
+        if controller.isRunning { return .green }
+        if controller.isStarting { return .orange }
+        return .secondary
+    }
+
+    private var statusLabel: String {
+        if controller.isRunning { return "运行中" }
+        if controller.isStarting { return "启动中" }
+        return "已停止"
+    }
+
+    var body: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 14) {
+                // Header + Power Toggle
+                HStack(alignment: .center) {
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 8) {
+                            Text("DevEco2API")
+                                .font(.title2.bold())
+                            HStack(spacing: 5) {
+                                Circle()
+                                    .fill(statusColor)
+                                    .frame(width: 8, height: 8)
+                                Text(statusLabel)
+                                    .font(.caption.weight(.medium))
+                                    .foregroundStyle(statusColor)
+                            }
+                            .padding(.horizontal, 8)
+                            .padding(.vertical, 3)
+                            .background(statusColor.opacity(0.12))
+                            .clipShape(Capsule())
+                        }
+                        Text("Anthropic & OpenAI 本地网关 · 适配 ccswitch / Claude Code")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Toggle("", isOn: Binding(
+                        get: { controller.isRunning || controller.isStarting },
+                        set: { controller.toggleServer($0) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.large)
+                }
+                .padding(.bottom, 2)
+
+                // ccswitch Connection Card
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("兼容协议")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Picker("", selection: Binding(
+                                get: { controller.settings.protocolMode },
+                                set: { controller.setProtocolMode($0) }
+                            )) {
+                                ForEach(ApiProtocolMode.allCases) { mode in
+                                    Text(mode.title).tag(mode)
+                                }
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            .frame(width: 240)
+                        }
+
+                        CopyRow(
+                            label: controller.settings.protocolMode == .openai
+                                ? "请求地址 / Base URL（OpenAI 模式已自动补 /v1）"
+                                : "请求地址 / Base URL（Anthropic 模式，粘贴到 ccswitch）",
+                            value: controller.displayBaseURL,
+                            fieldKey: "base_url",
+                            controller: controller
+                        )
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text("API Key（x-api-key / Bearer 通用）")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            HStack(spacing: 8) {
+                                TextField("sk-deveco2api", text: $controller.settings.apiKey)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.body, design: .monospaced))
+                                Button(action: { controller.copyToClipboard(controller.settings.apiKey, field: "api_key") }) {
+                                    Label(
+                                        controller.copiedField == "api_key" ? "已复制" : "复制",
+                                        systemImage: controller.copiedField == "api_key" ? "checkmark" : "doc.on.doc"
+                                    )
+                                    .frame(width: 68)
+                                }
+                                .buttonStyle(.bordered)
+                                Button("随机") {
+                                    controller.regenerateApiKey()
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack {
+                                Text("默认模型（用于 claude-* 自动映射）")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button("刷新上游模型") {
+                                    Task { await controller.fetchModels() }
+                                }
+                                .buttonStyle(.link)
+                                .font(.caption)
+                            }
+                            HStack(spacing: 8) {
+                                TextField("输入或选择模型 ID（如 deepseek-v3.2-1017）", text: $controller.settings.model)
+                                    .textFieldStyle(.roundedBorder)
+                                    .font(.system(.body, design: .monospaced))
+                                if !controller.availableModels.isEmpty {
+                                    Menu {
+                                        ForEach(controller.availableModels, id: \.self) { m in
+                                            Button(m) {
+                                                controller.settings.model = m
+                                            }
+                                        }
+                                    } label: {
+                                        Image(systemName: "chevron.down.circle")
+                                    }
+                                    .menuStyle(.borderlessButton)
+                                    .frame(width: 24)
+                                }
+                                Button(action: { controller.copyToClipboard(controller.settings.model, field: "model") }) {
+                                    Label(
+                                        controller.copiedField == "model" ? "已复制" : "复制",
+                                        systemImage: controller.copiedField == "model" ? "checkmark" : "doc.on.doc"
+                                    )
+                                    .frame(width: 68)
+                                }
+                                .buttonStyle(.bordered)
+                            }
+                        }
+
+                        Text(controller.settings.protocolMode.hint)
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                    .padding(6)
+                } label: {
+                    Label("ccswitch 连接信息", systemImage: "link")
+                        .font(.subheadline.weight(.semibold))
+                }
+
+                // Huawei Account Card
+                GroupBox {
+                    HStack {
+                        VStack(alignment: .leading, spacing: 2) {
+                            if controller.loggedIn {
+                                Label(
+                                    controller.userName.isEmpty ? "已登录华为账号" : "已登录：\(controller.userName)",
+                                    systemImage: "checkmark.seal.fill"
+                                )
+                                .foregroundStyle(.green)
+                                .font(.subheadline.weight(.medium))
+                            } else {
+                                Label("未登录华为账号", systemImage: "exclamationmark.triangle.fill")
+                                    .foregroundStyle(.orange)
+                                    .font(.subheadline.weight(.medium))
+                            }
+                            if controller.requestCount > 0 {
+                                Text("本次运行已转发 \(controller.requestCount) 次请求")
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                            }
+                        }
+                        Spacer()
+                        Button(action: { controller.startHuaweiLogin() }) {
+                            if controller.isLoggingIn {
+                                ProgressView()
+                                    .controlSize(.small)
+                                    .padding(.horizontal, 12)
+                            } else {
+                                Text(controller.loggedIn ? "重新登录" : "登录华为账号")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .disabled(controller.isLoggingIn)
+                    }
+                    .padding(6)
+                } label: {
+                    Label("华为账号", systemImage: "person.badge.key")
+                        .font(.subheadline.weight(.semibold))
+                }
+
+                // Settings Card
+                GroupBox {
+                    VStack(alignment: .leading, spacing: 10) {
+                        HStack {
+                            Text("监听端口")
+                            Spacer()
+                            TextField("10102", text: $controller.settings.port)
+                                .textFieldStyle(.roundedBorder)
+                                .frame(width: 90)
+                                .multilineTextAlignment(.trailing)
+                                .font(.system(.body, design: .monospaced))
+                        }
+                        Toggle("会话复用（防 5 次/分限流，推荐开启）", isOn: $controller.settings.sessionReuse)
+                        Toggle("自动映射 claude-* 模型名到默认模型", isOn: $controller.settings.autoMapClaude)
+                        Toggle("打开软件时自动启动服务", isOn: $controller.settings.autoStart)
+                        Toggle("开机自动启动", isOn: Binding(
+                            get: { controller.settings.launchAtLogin },
+                            set: { controller.setLaunchAtLogin($0) }
+                        ))
+
+                        HStack {
+                            if !controller.lastError.isEmpty {
+                                Text(controller.lastError)
+                                    .font(.caption2)
+                                    .foregroundStyle(.red)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                            Spacer()
+                            Button("保存并重启服务") {
+                                controller.saveSettingsToConfig()
+                                controller.restartServer()
+                            }
+                            .buttonStyle(.bordered)
+                        }
+                    }
+                    .padding(6)
+                } label: {
+                    Label("代理设置", systemImage: "slider.horizontal.3")
+                        .font(.subheadline.weight(.semibold))
+                }
+
+                // Logs
+                DisclosureGroup(isExpanded: $showLogs) {
+                    VStack(alignment: .trailing, spacing: 6) {
+                        ScrollView {
+                            Text(controller.logText.isEmpty ? "暂无日志" : controller.logText)
+                                .font(.system(size: 11, design: .monospaced))
+                                .frame(maxWidth: .infinity, alignment: .leading)
+                                .textSelection(.enabled)
+                                .padding(8)
+                        }
+                        .frame(height: 140)
+                        .background(Color(nsColor: .textBackgroundColor))
+                        .cornerRadius(6)
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6)
+                                .stroke(Color.secondary.opacity(0.2), lineWidth: 1)
+                        )
+                        Button("清空日志") {
+                            controller.clearLog()
+                        }
+                        .font(.caption)
+                        .buttonStyle(.borderless)
+                    }
+                    .padding(.top, 6)
+                } label: {
+                    Label("运行日志", systemImage: "terminal")
+                        .font(.subheadline.weight(.semibold))
+                }
+            }
+            .padding(18)
+        }
+        .frame(minWidth: 460, idealWidth: 490, minHeight: 540, idealHeight: 600)
+    }
+}
+
+// MARK: - App Delegate & Entry
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    weak var controller: ProxyController?
+
+    func applicationWillTerminate(_ notification: Notification) {
+        controller?.shutdownForQuit()
+    }
+}
+
+@main
+struct DevEco2APIApp: App {
+    @NSApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+    @StateObject private var controller = ProxyController()
+
+    var body: some Scene {
+        WindowGroup("DevEco2API") {
+            ContentView(controller: controller)
+                .onAppear {
+                    appDelegate.controller = controller
+                }
+        }
+        .windowResizability(.contentSize)
+
+        MenuBarExtra {
+            Text(controller.isRunning ? "运行中 · \(controller.displayBaseURL)" : "已停止")
+            Divider()
+            Button(controller.isRunning ? "停止服务" : "启动服务") {
+                controller.toggleServer(!controller.isRunning)
+            }
+            Divider()
+            Button("复制 Base URL (\(controller.settings.protocolMode == .openai ? "OpenAI /v1" : "Anthropic"))") {
+                controller.copyToClipboard(controller.displayBaseURL, field: "base_url")
+            }
+            Button("复制 API Key") {
+                controller.copyToClipboard(controller.settings.apiKey, field: "api_key")
+            }
+            Divider()
+            Button("打开主界面") {
+                NSApp.activate(ignoringOtherApps: true)
+                for window in NSApp.windows {
+                    window.makeKeyAndOrderFront(nil)
+                }
+            }
+            Button("退出") {
+                controller.shutdownForQuit()
+                NSApp.terminate(nil)
+            }
+        } label: {
+            Image(systemName: controller.isRunning ? "bolt.horizontal.circle.fill" : "bolt.horizontal.circle")
+        }
+    }
+}

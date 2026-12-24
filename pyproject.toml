@@ -1,0 +1,15 @@
+[project]
+name = "deveco2api"
+version = "1.0.0"
+description = "DevEco Code to Anthropic & OpenAI compatible API gateway with macOS and Windows desktop apps"
+readme = "README.md"
+license = "AGPL-3.0-only"
+requires-python = ">=3.13"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn[standard]>=0.32.0",
+    "httpx>=0.28.0",
+    "requests>=2.32.0",
+    "colorlog>=6.9.0",
+    "tomli-w>=1.0.0",
+]
