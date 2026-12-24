@@ -209,7 +209,7 @@ def _extract_http_error(resp: httpx.Response) -> dict[str, Any]:
 
 def _build_deveco_body(config: Config, request_body: dict[str, Any]) -> dict[str, Any]:
     model = request_body.get("model", config.deveco.model)
-    keep_vision = model in (config.deveco.vision_models or [])
+    keep_vision = bool(config.deveco.pass_through_images) or (model in (config.deveco.vision_models or []))
     messages = _normalize_messages(request_body.get("messages", []), keep_vision)
     stream = request_body.get("stream", False)
     max_tokens = request_body.get("max_tokens", 32000)
@@ -598,6 +598,7 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             "port": config.server.port,
             "session_reuse": config.deveco.session_reuse,
             "auto_map_claude_models": config.deveco.auto_map_claude_models,
+            "pass_through_images": config.deveco.pass_through_images,
             "request_count": stats["request_count"],
             "last_model": stats["last_model"],
             "last_error": stats["last_error"],

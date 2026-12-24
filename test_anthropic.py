@@ -266,7 +266,31 @@ def run() -> None:
         assert r.status_code == 429
         assert r.json()["error"]["type"] == "rate_limit_error"
 
-        print("ALL ANTHROPIC TESTS PASSED (8/8)")
+        # 9. Image passthrough toggle (pass_through_images)
+        MODE["kind"] = "text"
+        img_req = {
+            "model": "claude-sonnet-4-5",
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"type": "text", "text": "describe"},
+                    {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "QUJD"}},
+                ],
+            }],
+        }
+        cfg.deveco.pass_through_images = False
+        r = client.post("/v1/messages", headers={"x-api-key": API_KEY}, json=img_req)
+        assert r.status_code == 200
+        assert LAST_REQ["body"]["messages"][0]["content"] == "describe\n[image]", LAST_REQ["body"]["messages"]
+
+        cfg.deveco.pass_through_images = True
+        r = client.post("/v1/messages", headers={"x-api-key": API_KEY}, json=img_req)
+        assert r.status_code == 200
+        sent_content = LAST_REQ["body"]["messages"][0]["content"]
+        assert isinstance(sent_content, list) and sent_content[1]["type"] == "image_url", sent_content
+        assert sent_content[1]["image_url"]["url"] == "data:image/png;base64,QUJD"
+
+        print("ALL ANTHROPIC TESTS PASSED (9/9)")
     finally:
         server.shutdown()
 

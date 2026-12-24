@@ -135,7 +135,7 @@ def anthropic_to_openai_request(body: dict[str, Any], config: Config) -> tuple[d
     """
     requested_model = str(body.get("model") or "")
     resolved_model = resolve_anthropic_model(requested_model, config)
-    keep_vision = resolved_model in (config.deveco.vision_models or [])
+    keep_vision = bool(config.deveco.pass_through_images) or (resolved_model in (config.deveco.vision_models or []))
 
     messages: list[dict[str, Any]] = []
     system_text = _extract_system_text(body.get("system"))

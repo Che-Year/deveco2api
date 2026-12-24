@@ -34,6 +34,7 @@ struct AppSettings: Equatable {
     var model: String = "DeepSeek-V4.1-Flash-1017"
     var sessionReuse: Bool = true
     var autoMapClaude: Bool = true
+    var passThroughImages: Bool = false
     var autoStart: Bool = true
     var launchAtLogin: Bool = false
     var protocolMode: ApiProtocolMode = .anthropic
@@ -49,6 +50,7 @@ struct BackendStatus: Decodable {
     let port: Int?
     let session_reuse: Bool?
     let auto_map_claude_models: Bool?
+    let pass_through_images: Bool?
     let request_count: Int?
     let last_model: String?
     let last_error: String?
@@ -198,6 +200,7 @@ final class ProxyController: ObservableObject {
             "model": cfg.deveco.model,
             "session_reuse": bool(cfg.deveco.session_reuse),
             "auto_map_claude_models": bool(cfg.deveco.auto_map_claude_models),
+            "pass_through_images": bool(cfg.deveco.pass_through_images),
             "logged_in": bool(cfg.deveco.auth.access_token),
             "user_name": cfg.deveco.auth.user_name or "",
         }, ensure_ascii=False))
@@ -214,6 +217,7 @@ final class ProxyController: ObservableObject {
         settings.model = (dict["model"] as? String) ?? settings.model
         settings.sessionReuse = (dict["session_reuse"] as? Bool) ?? settings.sessionReuse
         settings.autoMapClaude = (dict["auto_map_claude_models"] as? Bool) ?? settings.autoMapClaude
+        settings.passThroughImages = (dict["pass_through_images"] as? Bool) ?? settings.passThroughImages
         loggedIn = (dict["logged_in"] as? Bool) ?? false
         userName = (dict["user_name"] as? String) ?? ""
     }
@@ -228,6 +232,7 @@ final class ProxyController: ObservableObject {
             "model": settings.model.trimmingCharacters(in: .whitespacesAndNewlines),
             "session_reuse": settings.sessionReuse,
             "auto_map_claude_models": settings.autoMapClaude,
+            "pass_through_images": settings.passThroughImages,
         ]
         guard let jsonData = try? JSONSerialization.data(withJSONObject: payload),
               let jsonStr = String(data: jsonData, encoding: .utf8)
@@ -246,6 +251,7 @@ final class ProxyController: ObservableObject {
         cfg.deveco.model = upd["model"]
         cfg.deveco.session_reuse = bool(upd["session_reuse"])
         cfg.deveco.auto_map_claude_models = bool(upd["auto_map_claude_models"])
+        cfg.deveco.pass_through_images = bool(upd["pass_through_images"])
         save_config(cfg, p)
         print("OK")
         """
@@ -829,6 +835,7 @@ struct ContentView: View {
                         }
                         Toggle("会话复用（防 5 次/分限流，推荐开启）", isOn: $controller.settings.sessionReuse)
                         Toggle("自动映射 claude-* 模型名到默认模型", isOn: $controller.settings.autoMapClaude)
+                        Toggle("图片模态透传（绕过白名单，直接发图给上游）", isOn: $controller.settings.passThroughImages)
                         Toggle("打开软件时自动启动服务", isOn: $controller.settings.autoStart)
                         Toggle("开机自动启动", isOn: Binding(
                             get: { controller.settings.launchAtLogin },

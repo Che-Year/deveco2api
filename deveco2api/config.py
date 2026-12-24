@@ -63,8 +63,10 @@ class DevEcoConfig:
     auto_map_claude_models: bool = True
     # 可选的显式模型别名映射，例如 {"deepseek-1017": "..."}
     model_aliases: dict[str, str] = field(default_factory=dict)
+    # pass_through_images: 强制将图片多模态内容透传给上游（开启后绕过 vision_models 白名单）
+    pass_through_images: bool = False
     # vision_models: 这些模型收图，多模态 content 数组原样透传给上游。
-    vision_models: list[str] = field(default_factory=lambda: ["Qwen3_VL_235B_A22B_Instruct"])
+    vision_models: list[str] = field(default_factory=lambda: ["Qwen3_VL_235B_A22B_Instruct", "Qwen3_5_397B_A17B_w8a8_single"])
     auth: DevEcoAuthConfig = field(default_factory=DevEcoAuthConfig)
 
     @classmethod
@@ -95,7 +97,8 @@ class DevEcoConfig:
             session_ttl_minutes=int(data.get("session_ttl_minutes", 30)),
             auto_map_claude_models=bool(data.get("auto_map_claude_models", True)),
             model_aliases=aliases,
-            vision_models=list(data.get("vision_models", ["Qwen3_VL_235B_A22B_Instruct"])),
+            pass_through_images=bool(data.get("pass_through_images", False)),
+            vision_models=list(data.get("vision_models", ["Qwen3_VL_235B_A22B_Instruct", "Qwen3_5_397B_A17B_w8a8_single"])),
             auth=DevEcoAuthConfig.from_dict(data.get("auth", {})),
         )
 
@@ -117,6 +120,7 @@ class DevEcoConfig:
             "session_ttl_minutes": self.session_ttl_minutes,
             "auto_map_claude_models": self.auto_map_claude_models,
             "model_aliases": self.model_aliases,
+            "pass_through_images": self.pass_through_images,
             "vision_models": self.vision_models,
             "auth": self.auth.to_dict(),
         }

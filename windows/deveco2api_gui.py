@@ -175,6 +175,7 @@ class DevEco2APIWindow:
         self.var_port = tk.StringVar(value=str(self.config.server.port))
         self.var_session_reuse = tk.BooleanVar(value=bool(self.config.deveco.session_reuse))
         self.var_auto_map = tk.BooleanVar(value=bool(self.config.deveco.auto_map_claude_models))
+        self.var_pass_through_images = tk.BooleanVar(value=bool(self.config.deveco.pass_through_images))
         self.var_auto_start = tk.BooleanVar(value=self.auto_start)
         self.var_launch_at_login = tk.BooleanVar(value=_is_launch_at_login_enabled())
         self.var_account = tk.StringVar()
@@ -381,6 +382,7 @@ class DevEco2APIWindow:
 
         ttk.Checkbutton(st, text="会话复用（防 5 次/分限流，推荐开启）", variable=self.var_session_reuse).pack(anchor=tk.W, pady=2)
         ttk.Checkbutton(st, text="自动映射 claude-* 模型名到默认模型", variable=self.var_auto_map).pack(anchor=tk.W, pady=2)
+        ttk.Checkbutton(st, text="图片模态透传（绕过白名单，直接发图给上游）", variable=self.var_pass_through_images).pack(anchor=tk.W, pady=2)
         ttk.Checkbutton(st, text="打开软件时自动启动服务", variable=self.var_auto_start, command=self._save_auto_start).pack(anchor=tk.W, pady=2)
         ttk.Checkbutton(
             st,
@@ -470,6 +472,7 @@ class DevEco2APIWindow:
         self.config.deveco.model = self.var_model.get().strip() or "DeepSeek-V4.1-Flash-1017"
         self.config.deveco.session_reuse = bool(self.var_session_reuse.get())
         self.config.deveco.auto_map_claude_models = bool(self.var_auto_map.get())
+        self.config.deveco.pass_through_images = bool(self.var_pass_through_images.get())
         save_config(self.config, self.config_path)
         self._save_ui_prefs()
         self.var_base_url.set(self._display_base_url())
