@@ -6,7 +6,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Any, AsyncGenerator, Optional
 
 import httpx
@@ -245,11 +245,11 @@ def _build_deveco_body(config: Config, request_body: dict[str, Any]) -> dict[str
 
 
 def _format_reset_time(raw: Any) -> Optional[str]:
-    """把上游的 UTC 时间串转为本地时区，格式与 DevEco Code 客户端一致（精确到分钟）。
+    """规范化上游的重置时间串（精确到分钟）。
 
-    上游返回形如 "2026-12-26 00:00:00"，实际是 UTC（客户端按 `${s.replace(" ","T")}Z`
-    解析后取本地小时，所以 UTC 00:00 在 UTC+8 显示为 08:00）。这里做同样的事，
-    保证代理层与客户端显示一致；本地时区无法确定时退回原始字符串。
+    上游返回形如 "2026-12-27 00:00:00"，**已经是本地时区（CST）的墙上时间**，不是 UTC：
+    实测 2026-12-26 00:09 CST 查询返回 "2026-12-27 00:00:00"，且用量恰在零点归零。
+    因此这里不做任何时区换算，只统一格式，避免多减/多加 8 小时。
     """
     if not isinstance(raw, str) or not raw.strip():
         return None
@@ -259,7 +259,7 @@ def _format_reset_time(raw: Any) -> Optional[str]:
             parsed = datetime.strptime(text, fmt)
         except ValueError:
             continue
-        return parsed.replace(tzinfo=timezone.utc).astimezone().strftime("%Y-%m-%d %H:%M")
+        return parsed.strftime("%Y-%m-%d %H:%M")
     return text
 
 
