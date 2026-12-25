@@ -482,6 +482,7 @@ public sealed partial class MainWindow : Window
             _lastLoggedIn = status.LoggedIn;
             _lastUserName = status.UserName;
             SetAccountUi(status.LoggedIn, status.UserName);
+            UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
             if (status.RequestCount > 0)
             {
                 RequestCountText.Text = $"本次运行已转发 {status.RequestCount} 次请求";
@@ -495,6 +496,79 @@ public sealed partial class MainWindow : Window
         finally
         {
             _pollingStatus = false;
+        }
+    }
+
+    /// <summary>根据后端返回的配额刷新用量卡片；无数据或未登录时隐藏。</summary>
+    private void UpdateQuotaUi(QuotaInfo? quota)
+    {
+        if (quota?.Period is null)
+        {
+            QuotaSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+        var p = quota.Period;
+        QuotaSection.Visibility = Visibility.Visible;
+        QuotaPercentText.Text = $"{p.PercentLeft:0.0}% 剩余";
+        QuotaPercentText.Foreground = new SolidColorBrush(QuotaColor(p.PercentLeft));
+        QuotaBar.Value = Math.Clamp(p.PercentLeft, 0, 100);
+        QuotaBar.Foreground = new SolidColorBrush(QuotaColor(p.PercentLeft));
+        QuotaUsedText.Text = $"{FormatTokens(p.Used)} / {FormatTokens(p.Total)}";
+
+        var label = quota.Primary switch
+        {
+            "hourly" => "每日额度",
+            "weekly" => "每周额度",
+            "monthly" => "每月额度",
+            _ => "额度",
+        };
+        QuotaResetText.Text = string.IsNullOrWhiteSpace(p.ResetTime)
+            ? label
+            : $"{label} · 重置：{p.ResetTime}";
+    }
+
+    /// <summary>剩余不足 3% 红色、不足 10% 橙色，其余使用强调蓝。</summary>
+    private static Color QuotaColor(double percentLeft)
+    {
+        if (percentLeft <= 3) return Color.FromArgb(255, 209, 52, 56);
+        if (percentLeft <= 10) return Color.FromArgb(255, 194, 116, 10);
+        return Color.FromArgb(255, 47, 111, 237);
+    }
+
+    /// <summary>按客户端口径把 token 数换算为 m / b 单位。</summary>
+    private static string FormatTokens(long value)
+    {
+        var millions = value / 1_000_000.0;
+        return millions >= 1000
+            ? $"{millions / 1000:0.0}b"
+            : $"{millions:0.0}m";
+    }
+
+    private async void RefreshQuotaButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (!_backend.IsRunning)
+        {
+            AppendLogLine("请先开启服务后再刷新用量");
+            return;
+        }
+        RefreshQuotaButton.IsEnabled = false;
+        try
+        {
+            var status = await _backend.FetchStatusAsync(refreshQuota: true);
+            if (status == null)
+            {
+                AppendLogLine("刷新用量失败：后端无响应");
+                return;
+            }
+            UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
+        }
+        catch (Exception ex)
+        {
+            AppendLogLine("刷新用量失败: " + ex.Message);
+        }
+        finally
+        {
+            RefreshQuotaButton.IsEnabled = true;
         }
     }
 

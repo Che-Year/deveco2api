@@ -227,6 +227,43 @@
                         </Border>
                     </StackPanel>
 
+                    <!-- ================= 用量额度 ================= -->
+                    <StackPanel x:Name="QuotaSection" Spacing="9" Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal" Spacing="7" Margin="4,0,0,0">
+                            <FontIcon Glyph="&#xE9D9;" FontSize="15" Foreground="#33353A" />
+                            <TextBlock Text="用量额度" Style="{StaticResource SectionTitleStyle}" />
+                        </StackPanel>
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="QuotaPercentText" Text="—" FontSize="20" FontWeight="SemiBold"
+                                               Foreground="#2F6FED" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="QuotaUsedText" Grid.Column="1" Text="—" FontSize="12.5"
+                                               Foreground="#6B6E76" VerticalAlignment="Center"
+                                               FontFamily="Consolas" />
+                                </Grid>
+                                <ProgressBar x:Name="QuotaBar" Height="8" CornerRadius="4"
+                                             Minimum="0" Maximum="100" Value="0"
+                                             Foreground="#2F6FED" Background="#E9EBF0" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock x:Name="QuotaResetText" Style="{StaticResource CaptionStyle}"
+                                               TextWrapping="Wrap" VerticalAlignment="Center" />
+                                    <HyperlinkButton x:Name="RefreshQuotaButton" Grid.Column="1" Content="刷新"
+                                                     Padding="6,2" VerticalAlignment="Center"
+                                                     Click="RefreshQuotaButton_Click" />
+                                </Grid>
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
                     <!-- ================= 代理设置 ================= -->
                     <StackPanel Spacing="9">
                         <StackPanel Orientation="Horizontal" Spacing="7" Margin="4,0,0,0">

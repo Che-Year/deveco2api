@@ -54,6 +54,31 @@ struct BackendStatus: Decodable {
     let request_count: Int?
     let last_model: String?
     let last_error: String?
+    let quota: QuotaInfo?
+}
+
+struct QuotaInfo: Decodable {
+    struct Period: Decodable {
+        let period_hours: Int?
+        let reset_time: String?
+        let total: Int
+        let used: Int
+        let remaining: Int
+        let percent_left: Double
+    }
+    let primary: String
+    let periods: [String: Period]
+
+    var current: Period? { periods[primary] ?? periods.values.first }
+
+    var periodLabel: String {
+        switch primary {
+        case "hourly": return "每日额度"
+        case "weekly": return "每周额度"
+        case "monthly": return "每月额度"
+        default: return "额度"
+        }
+    }
 }
 
 struct ModelsResponse: Decodable {
@@ -74,6 +99,8 @@ final class ProxyController: ObservableObject {
     @Published var loggedIn = false
     @Published var userName = ""
     @Published var requestCount = 0
+    @Published var quota: QuotaInfo?
+    @Published var isRefreshingQuota = false
     @Published var lastError = ""
     @Published var availableModels: [String] = []
     @Published var logText = ""
@@ -481,9 +508,27 @@ final class ProxyController: ObservableObject {
             userName = st.user_name ?? ""
             requestCount = st.request_count ?? 0
             lastError = st.last_error ?? ""
+            quota = st.quota
             return true
         } catch {
             return false
+        }
+    }
+
+    /// 强制刷新用量配额（绕过后端 30 秒缓存）。
+    func refreshQuota() async {
+        guard isRunning, let url = URL(string: "\(baseURL)/api/status?refresh_quota=true") else { return }
+        isRefreshingQuota = true
+        defer { Task { @MainActor in self.isRefreshingQuota = false } }
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 15.0
+        do {
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
+            let st = try JSONDecoder().decode(BackendStatus.self, from: data)
+            quota = st.quota
+        } catch {
+            appendLog("刷新用量失败: \(error.localizedDescription)")
         }
     }
 
@@ -638,6 +683,22 @@ struct ContentView: View {
         if controller.isRunning { return "运行中" }
         if controller.isStarting { return "启动中" }
         return "已停止"
+    }
+
+    /// 剩余用量不足 10% 显示橙色，不足 3% 显示红色
+    private func quotaColor(_ percentLeft: Double) -> Color {
+        if percentLeft <= 3 { return .red }
+        if percentLeft <= 10 { return .orange }
+        return .accentColor
+    }
+
+    /// 按上游口径把 token 数格式化为 m（百万）单位，与客户端一致
+    private func formatTokens(_ value: Int) -> String {
+        let millions = Double(value) / 1_000_000
+        if millions >= 1000 {
+            return String(format: "%.1fb", millions / 1000)
+        }
+        return String(format: "%.1fm", millions)
     }
 
     var body: some View {
@@ -819,6 +880,49 @@ struct ContentView: View {
                 } label: {
                     Label("华为账号", systemImage: "person.badge.key")
                         .font(.subheadline.weight(.semibold))
+                }
+
+                // Usage Quota Card
+                if let quota = controller.quota, let p = quota.current, controller.loggedIn {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("\(p.percent_left, specifier: "%.1f")% 剩余")
+                                    .font(.title3.weight(.semibold))
+                                    .foregroundStyle(quotaColor(p.percent_left))
+                                Spacer()
+                                Text("\(formatTokens(p.used)) / \(formatTokens(p.total))")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            ProgressView(value: max(0, min(1, p.percent_left / 100)))
+                                .progressViewStyle(.linear)
+                                .tint(quotaColor(p.percent_left))
+                            HStack {
+                                Text(quota.periodLabel + (p.reset_time.map { " · 重置：\($0)" } ?? ""))
+                                    .font(.caption2)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Button {
+                                    Task { await controller.refreshQuota() }
+                                } label: {
+                                    if controller.isRefreshingQuota {
+                                        ProgressView().controlSize(.small)
+                                    } else {
+                                        Image(systemName: "arrow.clockwise")
+                                    }
+                                }
+                                .buttonStyle(.borderless)
+                                .help("刷新用量")
+                                .disabled(controller.isRefreshingQuota)
+                            }
+                        }
+                        .padding(6)
+                    } label: {
+                        Label("用量额度", systemImage: "chart.bar.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
                 }
 
                 // Settings Card
