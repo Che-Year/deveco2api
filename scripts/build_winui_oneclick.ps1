@@ -6,6 +6,12 @@ param(
 # Build a single one-click EXE for the WinUI 3 app.
 # Prerequisite: the published folder dist\DevEco2API-WinUI3 from scripts\build_winui_release.ps1.
 $ErrorActionPreference = "Stop"
+# 见 build_winui_release.ps1：Windows PowerShell 5.1 会把原生命令的 stderr 日志当成
+# 异常抛出，外部命令成败统一用 $LASTEXITCODE 判断。
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $ErrorActionPreference = "Continue"
+}
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 

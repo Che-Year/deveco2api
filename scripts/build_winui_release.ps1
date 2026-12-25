@@ -7,6 +7,13 @@
 )
 
 $ErrorActionPreference = "Stop"
+# Windows PowerShell 5.1 会把原生命令写入 stderr 的正常日志（PyInstaller、uv、git 等）
+# 当成 NativeCommandError 抛异常，导致脚本在外部工具真正失败前就中止。外部命令的成败
+# 一律用 $LASTEXITCODE 判断，因此这里只让非终止错误不中断。
+if ($PSVersionTable.PSVersion.Major -lt 7) {
+    $PSNativeCommandUseErrorActionPreference = $false
+    $ErrorActionPreference = "Continue"
+}
 $RootDir = Split-Path -Parent $PSScriptRoot
 Set-Location $RootDir
 
