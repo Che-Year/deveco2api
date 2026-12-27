@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Callable, Optional
 
 import httpx
 from fastapi import Request
@@ -311,7 +311,23 @@ def _parse_tool_args(raw: str) -> dict[str, Any]:
 
 
 def _extract_anthropic_usage(usage: Any) -> dict[str, int]:
-    """从 OpenAI/DeepSeek usage 对象中提取 Anthropic 规范的 token 统计。"""
+    """从 OpenAI/DeepSeek usage 对象中提取 Anthropic 规范的 token 统计。
+
+    实测 DevEco 上游（DeepSeek-V4.1-Flash-1017）的 usage 形如：
+        {"prompt_tokens": 2022, "completion_tokens": 32,
+         "prompt_tokens_details": {"cached_tokens": 2021}}
+    其中 ``prompt_tokens_details.cached_tokens`` **恒等于 prompt_tokens - 1**，
+    与 prompt 内容、长度、会话是否重复都无关（短 prompt 12→11、长文 2022→2021、
+    全新内容 1452→1451 都是差 1），并非真实缓存命中。
+
+    因此：
+    - ``input_tokens`` 取 ``prompt_tokens``（真实输入总量），不再减去 cached_tokens
+      （否则恒为 1）；仅当上游给出可信的缓存字段时才按 Anthropic 语义扣除；
+    - ``cache_read_input_tokens`` 不采信 ``prompt_tokens_details.cached_tokens``，
+      只采信其他上游明确给出的 ``prompt_cache_hit_tokens`` / ``cache_read_input_tokens`` /
+      ``cache_creation_input_tokens`` 字段；
+    - ``output_tokens`` 取 ``completion_tokens``（实测准确，含 reasoning tokens）。
+    """
     if not isinstance(usage, dict):
         return {
             "input_tokens": 0,
@@ -321,21 +337,19 @@ def _extract_anthropic_usage(usage: Any) -> dict[str, int]:
         }
     prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    details = usage.get("prompt_tokens_details") or {}
-    cache_read = int(
-        (details.get("cached_tokens") if isinstance(details, dict) else 0)
-        or usage.get("prompt_cache_hit_tokens")
-        or usage.get("cache_read_input_tokens")
-        or 0
-    )
+    # 仅当上游给出 Anthropic 风格 / DeepSeek 源生的缓存字段时才采信，
+    # 忽略实测恒为 prompt_tokens-1 的 prompt_tokens_details.cached_tokens。
+    cache_read = int(usage.get("cache_read_input_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
     cache_creation = int(usage.get("cache_creation_input_tokens") or 0)
-    # Anthropic 规范中 input_tokens 为未命中缓存的输入 token
+    # Anthropic 规范中 input_tokens 为未命中缓存的输入。只有可信的 cache_read 字段
+    # （prompt_cache_hit_tokens / cache_read_input_tokens）才从 prompt_tokens 中扣除；
+    # 若上游是 Anthropic 原生形态（input_tokens 本身已是不含缓存的值），不做扣除。
     if "prompt_tokens" in usage and cache_read > 0:
-        non_cached_input = max(0, prompt_tokens - cache_read)
+        input_tokens = max(0, prompt_tokens - cache_read)
     else:
-        non_cached_input = max(0, prompt_tokens)
+        input_tokens = max(0, prompt_tokens)
     return {
-        "input_tokens": non_cached_input,
+        "input_tokens": input_tokens,
         "cache_read_input_tokens": cache_read,
         "cache_creation_input_tokens": cache_creation,
         "output_tokens": output_tokens,
@@ -408,8 +422,13 @@ async def openai_sse_to_anthropic_sse(
     response_model: str,
     strip_thinking: bool = False,
     estimated_input_tokens: int = 0,
+    on_usage: Optional[Callable[[Optional[dict[str, int]]], None]] = None,
 ) -> AsyncGenerator[str, None]:
-    """将上游 OpenAI SSE 实时翻译为标准 Anthropic Messages SSE 事件流。"""
+    """将上游 OpenAI SSE 实时翻译为标准 Anthropic Messages SSE 事件流。
+
+    ``on_usage``：流结束时回调一次最终 usage；若整条流上游都没给 usage 则回调 ``None``
+    （客户端侧此时退回估算值，仅供客户端展示，不能当成真实统计）。
+    """
     msg_id = _gen_msg_id()
     next_index = 0
     open_block_type: Optional[str] = None  # "thinking" | "text" | "tool_use"
@@ -570,7 +589,7 @@ async def openai_sse_to_anthropic_sse(
                 return
 
             usage = chunk.get("usage")
-            if isinstance(usage, dict):
+            if isinstance(usage, dict) and usage:
                 parsed_usage = _extract_anthropic_usage(usage)
                 if parsed_usage["input_tokens"] > 0 or parsed_usage["cache_read_input_tokens"] > 0:
                     input_tokens = parsed_usage["input_tokens"]
@@ -578,7 +597,9 @@ async def openai_sse_to_anthropic_sse(
                     cache_creation_input_tokens = parsed_usage["cache_creation_input_tokens"]
                 if parsed_usage["output_tokens"] > 0:
                     output_tokens = parsed_usage["output_tokens"]
-                    saw_upstream_usage = True
+                # 只要收到上游的 usage 帧就认为上游给出了统计（即便 completion_tokens 为 0），
+                # 避免极短响应被当成「上游没给 usage」而退回字符数估算。
+                saw_upstream_usage = True
 
             choices = chunk.get("choices") or []
             if not choices:
@@ -665,6 +686,16 @@ async def openai_sse_to_anthropic_sse(
         stop_reason = "tool_use" if saw_tool_calls else _map_finish_reason(finish_reason)
         if not saw_upstream_usage and emitted_chars > 0:
             output_tokens = max(1, emitted_chars // 3)
+        if on_usage is not None:
+            try:
+                on_usage({
+                    "input_tokens": input_tokens,
+                    "cache_read_input_tokens": cache_read_input_tokens,
+                    "cache_creation_input_tokens": cache_creation_input_tokens,
+                    "output_tokens": output_tokens,
+                } if saw_upstream_usage else None)
+            except Exception:
+                pass
         yield _sse_event("message_delta", {
             "type": "message_delta",
             "delta": {
@@ -683,9 +714,73 @@ async def openai_sse_to_anthropic_sse(
         await upstream.aclose()
 
 
+def _estimate_text_tokens(text: str) -> int:
+    """粗略估算一段文本的 token 数。
+
+    实测 DevEco 上游（DeepSeek-V4.1-Flash-1017）：
+    - 英文约 4 字符 / token（39 字符 ≈ 10 tokens，9000 字符 ≈ 2022 tokens）
+    - 中文约 1 字 / token（8 字 ≈ 9 tokens，14 字 ≈ 11 tokens）
+    比旧的 ``json.dumps 长度 // 3`` 更贴近真实值（旧算法把键名/引号等 JSON 语法也算进去，
+    短 prompt 会高估近一倍，例如 35 字符的真实 12 tokens 被估成 23）。
+    """
+    if not text:
+        return 0
+    wide = sum(1 for ch in text if ord(ch) >= 0x2E80)  # CJK 及全角标点
+    narrow = len(text) - wide
+    return wide + (narrow + 3) // 4
+
+
 def estimate_input_tokens(body: dict[str, Any]) -> int:
-    """对 /v1/messages/count_tokens 做简单近似估算（避免 Claude Code 报错）。"""
-    chars = len(json.dumps(body.get("system", ""), ensure_ascii=False))
-    chars += len(json.dumps(body.get("messages", []), ensure_ascii=False))
-    chars += len(json.dumps(body.get("tools", []), ensure_ascii=False))
-    return max(1, chars // 3)
+    """估算一次 /v1/messages 请求的 input_tokens（用于 message_start 占位与 count_tokens）。
+
+    按**原始文本**而不是 JSON 序列化后的长度估算，只计入实际会送给模型的内容：
+    system、各条消息的文本/思考/工具调用参数/工具结果，以及 tools 定义。
+    每条消息另加少量角色与格式开销。
+    """
+    total = 0
+
+    system = body.get("system")
+    if isinstance(system, str):
+        total += _estimate_text_tokens(system)
+    elif isinstance(system, list):
+        for block in system:
+            if isinstance(block, dict) and block.get("type") == "text":
+                total += _estimate_text_tokens(str(block.get("text", "")))
+
+    messages = body.get("messages") or []
+    if isinstance(messages, list):
+        for msg in messages:
+            if not isinstance(msg, dict):
+                continue
+            total += 4  # role / 消息框架开销
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += _estimate_text_tokens(content)
+            elif isinstance(content, list):
+                for block in content:
+                    if not isinstance(block, dict):
+                        total += _estimate_text_tokens(str(block))
+                        continue
+                    btype = block.get("type")
+                    if btype in ("text", "thinking"):
+                        total += _estimate_text_tokens(str(block.get("text") or block.get("thinking") or ""))
+                    elif btype == "tool_use":
+                        total += _estimate_text_tokens(str(block.get("name", "")))
+                        total += _estimate_text_tokens(json.dumps(block.get("input", {}), ensure_ascii=False))
+                    elif btype == "tool_result":
+                        inner = block.get("content")
+                        total += _estimate_text_tokens(_flatten_content_blocks(inner))
+                    elif btype == "image":
+                        total += 1000  # 图像 token 无法从字符数推算，取 Anthropic 常见档位的中值
+            # 其余字段（name / tool_call_id 等）开销很小，忽略
+
+    tools = body.get("tools")
+    if tools:
+        for tool in tools if isinstance(tools, list) else []:
+            if not isinstance(tool, dict):
+                continue
+            total += _estimate_text_tokens(str(tool.get("name", "")))
+            total += _estimate_text_tokens(str(tool.get("description", "")))
+            total += _estimate_text_tokens(json.dumps(tool.get("input_schema") or {}, ensure_ascii=False))
+
+    return max(1, total)

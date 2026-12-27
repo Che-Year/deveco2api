@@ -67,6 +67,24 @@ class MockAnthropicUpstream(BaseHTTPRequestHandler):
             return
 
         if self.path.endswith("/no-stream/chat/completions"):
+            if kind == "usage_cached":
+                # 真实上游形态：prompt_tokens_details.cached_tokens 恒为 prompt_tokens - 1
+                self._json(200, {
+                    "id": "chatcmpl-3",
+                    "model": body.get("model"),
+                    "choices": [{
+                        "index": 0,
+                        "finish_reason": "stop",
+                        "message": {"role": "assistant", "content": "pong"},
+                    }],
+                    "usage": {
+                        "prompt_tokens": 2022,
+                        "completion_tokens": 32,
+                        "total_tokens": 2054,
+                        "prompt_tokens_details": {"cached_tokens": 2021},
+                    },
+                })
+                return
             if kind == "tool_call":
                 self._json(200, {
                     "id": "chatcmpl-1",
@@ -100,6 +118,18 @@ class MockAnthropicUpstream(BaseHTTPRequestHandler):
                 }],
                 "usage": {"prompt_tokens": 10, "completion_tokens": 20},
             })
+            return
+
+        if kind == "stream_usage_cached":
+            self._sse_lines([
+                {"choices": [{"index": 0, "delta": {"role": "assistant", "content": "pong"}}]},
+                {"choices": [{"index": 0, "delta": {}, "finish_reason": "stop"}], "usage": {
+                    "prompt_tokens": 12,
+                    "completion_tokens": 3,
+                    "total_tokens": 15,
+                    "prompt_tokens_details": {"cached_tokens": 11},
+                }},
+            ])
             return
 
         if kind == "stream_think":
@@ -290,7 +320,36 @@ def run() -> None:
         assert isinstance(sent_content, list) and sent_content[1]["type"] == "image_url", sent_content
         assert sent_content[1]["image_url"]["url"] == "data:image/png;base64,QUJD"
 
-        print("ALL ANTHROPIC TESTS PASSED (9/9)")
+        # 10. Usage accuracy: upstream cached_tokens (always prompt_tokens-1) must not be
+        #     subtracted from input_tokens nor reported as cache_read_input_tokens.
+        MODE["kind"] = "usage_cached"
+        r = client.post("/v1/messages", headers={"x-api-key": API_KEY},
+                        json={"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200, r.text
+        u = r.json()["usage"]
+        assert u == {
+            "input_tokens": 2022,
+            "cache_read_input_tokens": 0,
+            "cache_creation_input_tokens": 0,
+            "output_tokens": 32,
+        }, u
+
+        MODE["kind"] = "stream_usage_cached"
+        r = client.post("/v1/messages", headers={"x-api-key": API_KEY}, json={
+            "model": "claude-sonnet-4-5", "stream": True, "max_tokens": 32,
+            "messages": [{"role": "user", "content": "Reply with exactly one word: pong"}],
+        })
+        assert r.status_code == 200, r.text
+        evts = _parse_sse(r.text)
+        delta = [p for (e, p) in evts if e == "message_delta"][0]
+        assert delta["usage"]["input_tokens"] == 12, delta["usage"]
+        assert delta["usage"]["cache_read_input_tokens"] == 0, delta["usage"]
+        assert delta["usage"]["output_tokens"] == 3, delta["usage"]
+        start = [p for (e, p) in evts if e == "message_start"][0]
+        # message_start 的 input_tokens 是估算值（上游 usage 在流末尾才到），应与实际接近
+        assert abs(start["message"]["usage"]["input_tokens"] - 12) <= 3, start["message"]["usage"]
+
+        print("ALL ANTHROPIC TESTS PASSED (10/10)")
     finally:
         server.shutdown()
 

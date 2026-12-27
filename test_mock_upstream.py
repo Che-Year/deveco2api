@@ -41,6 +41,8 @@ STATE = {
     "s53_think": True,      # GLM-5.3 流式是否输出思维链（False 模拟未思考/截断）
     "rl_stream": False,     # 流式返回上游限流形态（空 data: 帧 + error 帧）
     "rl_nostream": None,    # 非流式限流形态：None / "soft"（200+error 对象）/ "hard"（HTTP 429+error）
+    "usage_stream": "every",  # 流式每帧带 usage：every（实测上游 vLLM 行为）/ none（整条流无 usage）
+    "usage_nostream": True,   # 非流式响应是否附带 usage
 }
 REQS: list[dict] = []
 
@@ -122,6 +124,13 @@ class MockUpstream(BaseHTTPRequestHandler):
             parts = ["Let me think", " about it", " carefully.</thi", "nk>", "42"]
         else:
             parts = ["po", "ng"]
+        # 实测 DevEco 上游流式每帧都附带 usage，且 cached_tokens 恒等于 prompt_tokens - 1（伪缓存）
+        frame_usage = {
+            "prompt_tokens": 16,
+            "completion_tokens": 9,
+            "total_tokens": 25,
+            "prompt_tokens_details": {"cached_tokens": 15},
+        }
         for i, part in enumerate(parts):
             delta = {"role": "assistant", "content": part} if i == 0 else {"content": part}
             ch = {
@@ -135,6 +144,8 @@ class MockUpstream(BaseHTTPRequestHandler):
                     }
                 ],
             }
+            if STATE["usage_stream"] == "every":
+                ch["usage"] = dict(frame_usage)
             self.wfile.write(("data: %s\n\n" % json.dumps(ch)).encode())
             self.wfile.flush()
         self.wfile.write(b"data: [DONE]\n\n")
@@ -193,12 +204,20 @@ class MockUpstream(BaseHTTPRequestHandler):
                 if body.get("model") == "GLM-5.3"
                 else "pong"
             )
-            self._json(200, {
+            resp = {
                 "id": "c1",
                 "object": "chat.completion",
                 "choices": [{"index": 0, "message": {"role": "assistant", "content": content}, "finish_reason": "stop"}],
-                "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2},
-            })
+            }
+            if STATE["usage_nostream"]:
+                # 实测形态：真实输入 7，但 cached_tokens 恒等于 prompt_tokens - 1（不是真实缓存）
+                resp["usage"] = {
+                    "prompt_tokens": 7,
+                    "completion_tokens": 2,
+                    "total_tokens": 9,
+                    "prompt_tokens_details": {"cached_tokens": 6},
+                }
+            self._json(200, resp)
         elif self.path == "/sse/codeGenie/maas/v2/chat/completions":
             REQS.append({"kind": "chat_stream", "auth": self.headers.get("Authorization", "")})
             if not self._token_ok():
@@ -456,6 +475,105 @@ def main() -> int:
     assert n1 - n0 >= 2, f"保活应至少触发 2 次刷新（间隔 ≈1.8s），实际 {n1 - n0} 次"
     print(f"[+] token 保活：{n1 - n0} 次定时刷新（keepalive_hours=0.0005）")
 
+
+    # ---- 9) 用量统计：/api/status 的 usage 累计（每次请求只计一次，流式多帧 usage 不重复计） ----
+    cfg3 = Config()
+    cfg3.server.api_key = API_KEY
+    cfg3.deveco.base_url = base
+    cfg3.deveco.auth = DevEcoAuthConfig(jwt_token="jwt-1", access_token=NEW_TOKEN, user_name="tester")
+    tmpdir3 = Path(tempfile.mkdtemp(prefix="deveco2api-usage-"))
+    app3 = create_app(cfg3, str(tmpdir3 / "config.toml"))
+    zeros = {
+        "requests": 0, "unreported_requests": 0, "input_tokens": 0, "output_tokens": 0,
+        "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "total_tokens": 0,
+    }
+    with TestClient(app3) as c3:
+        def usage_now():
+            r = c3.get("/api/status", headers=hdr)
+            assert r.status_code == 200, r.text
+            return r.json()["usage"]
+
+        assert usage_now() == zeros, f"起始应为全 0: {usage_now()}"
+        print("[+] usage 初始全 0（含 unreported_requests=0）")
+
+        # 9a) OpenAI 非流式：上游 7 输入 / 2 输出，伪缓存 cached_tokens=6 必须被忽略（不能变成 input=1、cache=6）
+        STATE["usage_nostream"] = True
+        r = c3.post("/v1/chat/completions", headers=hdr, json={"model": "GLM-5.1", "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200, r.text
+        assert r.json()["usage"] == {"prompt_tokens": 7, "completion_tokens": 2, "total_tokens": 9}, r.json()["usage"]
+        u = usage_now()
+        assert u == {**zeros, "requests": 1, "input_tokens": 7, "output_tokens": 2, "total_tokens": 9}, u
+        print("[+] OpenAI 非流式：requests=1, input=7（不是 1）, output=2, total=9, cache_read=0（伪缓存 6 被忽略）")
+
+        # 9b) Anthropic 非流式：同样口径
+        r = c3.post("/v1/messages", headers={**hdr, "x-api-key": API_KEY}, json={
+            "model": "claude-sonnet-4-5", "max_tokens": 64, "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert r.status_code == 200, r.text
+        mu = r.json()["usage"]
+        assert mu["input_tokens"] == 7 and mu["output_tokens"] == 2 and mu["cache_read_input_tokens"] == 0, mu
+        u = usage_now()
+        assert u == {**zeros, "requests": 2, "input_tokens": 14, "output_tokens": 4, "total_tokens": 18}, u
+        print("[+] Anthropic 非流式：累计 requests=2, input=14, output=4, total=18")
+
+        # 9c) OpenAI 流式：实测上游每个 chunk 都带 usage（5 帧），只能计 1 次（16 输入 / 9 输出）
+        STATE["usage_stream"] = "every"
+        r = c3.post("/v1/chat/completions", headers=hdr, json={"model": "GLM-5.1", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200 and "data: [DONE]" in r.text
+        frames = [ln for ln in r.text.splitlines() if ln.startswith("data: ") and '"usage"' in ln]
+        assert len(frames) == 2, f"上游 5 帧均带 usage，代理 5 帧转发后剩 2 帧：{frames}"
+        assert all("cached_tokens" not in f and "prompt_tokens_details" not in f for f in frames), frames
+        u = usage_now()
+        assert u == {**zeros, "requests": 3, "input_tokens": 30, "output_tokens": 13, "total_tokens": 43}, u
+        print("[+] OpenAI 流式（每帧 usage ×5）：只计 1 次 → requests=3（不是 7/8）, input=30, output=13")
+
+        # 9d) Anthropic 流式 + 思维链剥离：只计 1 次
+        r = c3.post("/v1/messages", headers={**hdr, "x-api-key": API_KEY}, json={
+            "model": "GLM-5.3", "max_tokens": 64, "stream": True, "messages": [{"role": "user", "content": "hi"}],
+        })
+        assert r.status_code == 200 and "message_stop" in r.text, r.text[:200]
+        u = usage_now()
+        assert u == {**zeros, "requests": 4, "input_tokens": 46, "output_tokens": 22, "total_tokens": 68}, u
+        print("[+] Anthropic 流式：只计 1 次 → requests=4, input=46, output=22, total=68")
+
+        # 9e) 上游流里完全没 usage：Anthropic 客户端看到估算值占位，但统计只记「未上报」，不能当 0 也不能当估算值
+        STATE["usage_stream"] = "none"
+        r = c3.post("/v1/messages", headers={**hdr, "x-api-key": API_KEY}, json={
+            "model": "GLM-5.1", "max_tokens": 64, "stream": True, "messages": [{"role": "user", "content": "hi"}]},
+        )
+        assert r.status_code == 200 and "message_stop" in r.text
+        u = usage_now()
+        assert u == {**zeros, "requests": 4, "unreported_requests": 1, "input_tokens": 46, "output_tokens": 22, "total_tokens": 68}, u
+        print("[+] 流式无 usage：requests 仍为 4（不虚增）, unreported_requests=1, token 不累加估算值")
+
+        # 9f) OpenAI 流式无 usage：同样只记未上报
+        r = c3.post("/v1/chat/completions", headers=hdr, json={"model": "GLM-5.1", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200
+        u = usage_now()
+        assert u == {**zeros, "requests": 4, "unreported_requests": 2, "input_tokens": 46, "output_tokens": 22, "total_tokens": 68}, u
+        print("[+] OpenAI 流式无 usage：requests=4, unreported_requests=2")
+        STATE["usage_stream"] = "every"
+
+        # 9g) 非流式无 usage：记未上报
+        STATE["usage_nostream"] = False
+        r = c3.post("/v1/chat/completions", headers=hdr, json={"model": "GLM-5.1", "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 200 and "usage" not in r.json()
+        u = usage_now()
+        assert u == {**zeros, "requests": 4, "unreported_requests": 3, "input_tokens": 46, "output_tokens": 22, "total_tokens": 68}, u
+        STATE["usage_nostream"] = True
+        print("[+] 非流式无 usage：requests=4, unreported_requests=3")
+
+        # 9h) 上游报错 / 限流的请求不该计入 usage（没有 token 也没转发成功）
+        STATE["rl_nostream"] = "hard"
+        r = c3.post("/v1/chat/completions", headers=hdr, json={"model": "GLM-5.1", "messages": [{"role": "user", "content": "hi"}]})
+        assert r.status_code == 429, r.status_code
+        STATE["rl_nostream"] = None
+        STATE["rl_stream"] = True
+        r = c3.post("/v1/chat/completions", headers=hdr, json={"model": "GLM-5.1", "stream": True, "messages": [{"role": "user", "content": "hi"}]})
+        STATE["rl_stream"] = False
+        u = usage_now()
+        assert u == {**zeros, "requests": 4, "unreported_requests": 3, "input_tokens": 46, "output_tokens": 22, "total_tokens": 68}, u
+        print("[+] 上游 429 / 流式限流拒绝：usage 不变（只统计真正转发出去拿回结果的请求）")
 
     print("\nALL PASS ✔")
     return 0
