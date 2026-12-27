@@ -699,6 +699,15 @@ struct CopyRow: View {
     }
 }
 
+/// 按上游口径把 token 数格式化为 m（百万）单位，与客户端一致（ContentView 与状态栏菜单共用）
+func appFormatTokens(_ value: Int) -> String {
+    let millions = Double(value) / 1_000_000
+    if millions >= 1000 {
+        return String(format: "%.1fb", millions / 1000)
+    }
+    return String(format: "%.1fm", millions)
+}
+
 struct ContentView: View {
     @ObservedObject var controller: ProxyController
     @State private var showLogs = false
@@ -722,13 +731,19 @@ struct ContentView: View {
         return .accentColor
     }
 
-    /// 按上游口径把 token 数格式化为 m（百万）单位，与客户端一致
-    private func formatTokens(_ value: Int) -> String {
-        let millions = Double(value) / 1_000_000
-        if millions >= 1000 {
-            return String(format: "%.1fb", millions / 1000)
+    static func formatTokens(_ value: Int) -> String { appFormatTokens(value) }
+
+    private func formatTokens(_ value: Int) -> String { appFormatTokens(value) }
+
+    /// 状态栏菜单里的用量额度小字：已用 / 总量 + 重置时间
+    private func quotaMenuUsageText(_ p: QuotaInfo.Period) -> String { Self.quotaMenuUsageText(p) }
+
+    static func quotaMenuUsageText(_ p: QuotaInfo.Period) -> String {
+        var line = "已用 \(appFormatTokens(p.used)) / \(appFormatTokens(p.total))"
+        if let reset = p.reset_time {
+            line += " · 重置：\(reset)"
         }
-        return String(format: "%.1fm", millions)
+        return line
     }
 
     /// 用量统计卡片里的数值：小数字直接显示精确值，大数字才缩写为 m / b
@@ -1164,6 +1179,17 @@ struct DevEco2APIApp: App {
 
         MenuBarExtra {
             Text(controller.isRunning ? "运行中 · \(controller.displayBaseURL)" : "已停止")
+            if let quota = controller.quota, let p = quota.current {
+                Divider()
+                Text("\(quota.periodLabel)：剩余 \(ContentView.formatTokens(p.remaining))（\(String(format: "%.1f", p.percent_left))%）")
+                Text(ContentView.quotaMenuUsageText(p))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            } else if controller.loggedIn {
+                Divider()
+                Text("用量额度：暂无数据")
+                    .foregroundStyle(.secondary)
+            }
             Divider()
             Button(controller.isRunning ? "停止服务" : "启动服务") {
                 controller.toggleServer(!controller.isRunning)
