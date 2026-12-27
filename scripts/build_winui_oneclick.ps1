@@ -59,7 +59,10 @@ if (Test-Path $Payload) { Remove-Item -Force $Payload }
 # $Payload is an absolute path, so the archive is written outside $PublishDir while cwd is there.
 Push-Location $PublishDir
 try {
-    & $SevenZip a -t7z -mx=9 -ms=on -mmt=on -bso0 -bsp0 $Payload .
+    # Windows PowerShell can mistake a relative dot-directory executable path for a module name.
+    # Start the already SHA256-verified compressor via Start-Process; check only its exit code.
+    $zipProcess = Start-Process -FilePath $SevenZip -ArgumentList @("a", "-t7z", "-mx=9", "-ms=on", "-mmt=on", "-bso0", "-bsp0", ('"' + $Payload + '"'), ".") -NoNewWindow -PassThru -Wait
+    $LASTEXITCODE = $zipProcess.ExitCode
     if ($LASTEXITCODE -ne 0) { throw "7zr compression failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location

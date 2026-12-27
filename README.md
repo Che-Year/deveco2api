@@ -20,6 +20,7 @@
 - **Anthropic Messages API 兼容层**（`POST /v1/messages`、`POST /v1/messages/count_tokens`、`x-api-key` + `Bearer` 双鉴权）
 - **流式 Usage / 缓存字段透传**（`input_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`output_tokens`）
 - **桌面端用量额度显示**：WinUI 3 桌面端可查看剩余额度、已用/总量和重置时间，并手动刷新；接口不会返回任何 token。
+- **本次运行用量统计**：展示本次已转发请求与上游用量摘要，区分已上报和未上报；沿用上游最近合入的实际请求统计。
 - **协议模式一键切换**：Anthropic 兼容（不带 `/v1`） / OpenAI 兼容（自动补 `/v1`）
 - **默认适配 `DeepSeek-V4.1-Flash-1017`**（上游实测 1M 上下文 / 128K 输出，默认加入 `thinking_models` 自动剥离思维链）
 - **`/v1/models` 元数据透传**：透传上游 `context_window`、`max_output_tokens`、`thinking_mode`、`tool_call_mode`

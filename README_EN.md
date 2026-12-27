@@ -21,6 +21,7 @@ This repo adds:
 - **Anthropic Messages compatibility** — `POST /v1/messages` and `POST /v1/messages/count_tokens`, accepting both `x-api-key` and `Bearer` authentication.
 - **Streaming usage and cache metadata passthrough** — `input_tokens`, `cache_read_input_tokens`, `cache_creation_input_tokens`, and `output_tokens`.
 - **Desktop usage quota** — the WinUI 3 app can show remaining quota, used/total tokens and reset time, with a manual refresh control. The API does not expose tokens.
+- **Per-run usage statistics** — shows requests forwarded in this run and reported versus unreported upstream usage, following the upstream implementation.
 - **One-click protocol switching** — Anthropic mode uses no `/v1` suffix; OpenAI mode appends `/v1`.
 - **A default model preset of `DeepSeek-V4.1-Flash-1017`** — observed from upstream at a 1M context window and 128K output limit, with the model in `thinking_models` by default for automatic thinking-content extraction.
 - **`/v1/models` metadata passthrough** — exposes upstream `context_window`, `max_output_tokens`, `thinking_mode`, and `tool_call_mode`.
