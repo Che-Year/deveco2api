@@ -3,7 +3,17 @@ using System.Text.Json;
 
 namespace DevEco2API.Services;
 
-public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount, QuotaInfo? Quota);
+public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount, QuotaInfo? Quota, UsageTotals? Usage = null);
+
+/// <summary>本次运行内的 token 用量累计（后端从上游 usage 累加，不是估算），字段同 /api/status 的 usage。</summary>
+public sealed record UsageTotals(
+    long Requests,
+    long UnreportedRequests,
+    long InputTokens,
+    long OutputTokens,
+    long CacheReadInputTokens,
+    long CacheCreationInputTokens,
+    long TotalTokens);
 
 /// <summary>上游用量配额（后端已统一为 UTC→本地时区，字段同 /api/status 的 quota）。</summary>
 public sealed record QuotaPeriod(
@@ -267,7 +277,7 @@ public sealed class BackendService : IDisposable
                 : "";
             var count = 0;
             if (root.TryGetProperty("request_count", out var c) && c.TryGetInt32(out var parsed)) count = parsed;
-            return new BackendStatus(loggedIn, userName, count, ParseQuota(root));
+            return new BackendStatus(loggedIn, userName, count, ParseQuota(root), ParseUsage(root));
         }
         catch
         {
@@ -317,6 +327,33 @@ public sealed class BackendService : IDisposable
             percent = pv;
 
         return new QuotaInfo(primary, new QuotaPeriod(hours, reset, Num("total"), Num("used"), Num("remaining"), percent));
+    }
+
+    private static UsageTotals? ParseUsage(JsonElement root)
+    {
+        if (!root.TryGetProperty("usage", out var usage) || usage.ValueKind != JsonValueKind.Object)
+            return null;
+
+        long Num(string name)
+        {
+            if (!usage.TryGetProperty(name, out var v) || v.ValueKind != JsonValueKind.Number) return 0;
+            if (v.TryGetInt64(out var i)) return Math.Max(0, i);
+            if (v.TryGetDouble(out var d)) return Math.Max(0, (long)d);
+            return 0;
+        }
+
+        var input = Num("input_tokens");
+        var output = Num("output_tokens");
+        // total_tokens 缺省时用「输入 + 输出」补齐（= 上游 prompt_tokens + completion_tokens）
+        var total = usage.TryGetProperty("total_tokens", out var t) && t.ValueKind == JsonValueKind.Number ? Num("total_tokens") : input + output;
+        return new UsageTotals(
+            Num("requests"),
+            Num("unreported_requests"),
+            input,
+            output,
+            Num("cache_read_input_tokens"),
+            Num("cache_creation_input_tokens"),
+            total);
     }
 
     public async Task<List<string>> FetchModelsAsync()

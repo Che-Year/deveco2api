@@ -264,6 +264,94 @@
                         </Border>
                     </StackPanel>
 
+                    <!-- ================= 用量统计（本次运行累计，来自后端 /api/status 的 usage） ================= -->
+                    <StackPanel x:Name="UsageSection" Spacing="9" Visibility="Collapsed">
+                        <StackPanel Orientation="Horizontal" Spacing="7" Margin="4,0,0,0">
+                            <FontIcon Glyph="&#xE9D2;" FontSize="15" Foreground="#33353A" />
+                            <TextBlock Text="用量统计" Style="{StaticResource SectionTitleStyle}" />
+                        </StackPanel>
+                        <Border Style="{StaticResource CardStyle}">
+                            <StackPanel Spacing="10">
+                                <Grid ColumnSpacing="12">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="总用量" FontSize="12" Foreground="#6B6E76" VerticalAlignment="Bottom" Margin="0,0,0,2" />
+                                    <TextBlock x:Name="UsageTotalText" Grid.Column="1" Text="0" FontSize="22" FontWeight="SemiBold"
+                                               Foreground="#15161A" VerticalAlignment="Center"
+                                               FontFamily="Consolas" />
+                                </Grid>
+                                <Border Height="1" Background="#14000000" />
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Glyph="&#xE896;" FontSize="12" Foreground="#2F6FED" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="输入" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="UsageInputText" Grid.Column="2" Text="0" FontSize="13" Foreground="#1B1C1F"
+                                               HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" />
+                                </Grid>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Glyph="&#xE898;" FontSize="12" Foreground="#1E9E5A" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="输出" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="UsageOutputText" Grid.Column="2" Text="0" FontSize="13" Foreground="#1B1C1F"
+                                               HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" />
+                                </Grid>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Glyph="&#xE945;" FontSize="12" Foreground="#C2740A" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="缓存命中" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
+                                    <Border Grid.Column="2" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                            Background="#14000000" CornerRadius="8" Padding="6,1">
+                                        <TextBlock Text="上游未提供" FontSize="10.5" Foreground="#7A7D85" />
+                                    </Border>
+                                    <TextBlock x:Name="UsageCacheReadText" Grid.Column="3" Text="0" FontSize="13" Foreground="#9A9DA4"
+                                               HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" />
+                                </Grid>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon Glyph="&#xE896;" FontSize="12" Foreground="#7B5BD6" VerticalAlignment="Center" />
+                                    <TextBlock Grid.Column="1" Text="缓存写入" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
+                                    <Border Grid.Column="2" HorizontalAlignment="Left" VerticalAlignment="Center"
+                                            Background="#14000000" CornerRadius="8" Padding="6,1">
+                                        <TextBlock Text="上游未提供" FontSize="10.5" Foreground="#7A7D85" />
+                                    </Border>
+                                    <TextBlock x:Name="UsageCacheCreateText" Grid.Column="3" Text="0" FontSize="13" Foreground="#9A9DA4"
+                                               HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" />
+                                </Grid>
+                                <Grid ColumnSpacing="8">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                    </Grid.ColumnDefinitions>
+                                    <TextBlock Text="请求" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
+                                    <TextBlock x:Name="UsageRequestsText" Grid.Column="1" Text="已统计 0 次" FontSize="12"
+                                               Foreground="#6B6E76" HorizontalAlignment="Right" VerticalAlignment="Center" />
+                                </Grid>
+                                <TextBlock Style="{StaticResource HintStyle}"
+                                           Text="小字说明：统计为本次运行累计，数据来自上游 usage，非估算；输入、输出、总量为上游真值（输出含思考 tokens）。缓存命中/写入恒为 0 不是真的没命中：上游返回的 cached_tokens 恒等于 prompt_tokens - 1，是伪数据，已忽略并不计入总量。上游没给 usage 的请求（如流中断）只计入“未上报”，其 token 不统计。停止服务或重启后清零。" />
+                            </StackPanel>
+                        </Border>
+                    </StackPanel>
+
                     <!-- ================= 代理设置 ================= -->
                     <StackPanel Spacing="9">
                         <StackPanel Orientation="Horizontal" Spacing="7" Margin="4,0,0,0">

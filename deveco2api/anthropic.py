@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import json
 import uuid
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Callable, Optional
 
 import httpx
 from fastapi import Request
@@ -422,8 +422,13 @@ async def openai_sse_to_anthropic_sse(
     response_model: str,
     strip_thinking: bool = False,
     estimated_input_tokens: int = 0,
+    on_usage: Optional[Callable[[Optional[dict[str, int]]], None]] = None,
 ) -> AsyncGenerator[str, None]:
-    """将上游 OpenAI SSE 实时翻译为标准 Anthropic Messages SSE 事件流。"""
+    """将上游 OpenAI SSE 实时翻译为标准 Anthropic Messages SSE 事件流。
+
+    ``on_usage``：流结束时回调一次最终 usage；若整条流上游都没给 usage 则回调 ``None``
+    （客户端侧此时退回估算值，仅供客户端展示，不能当成真实统计）。
+    """
     msg_id = _gen_msg_id()
     next_index = 0
     open_block_type: Optional[str] = None  # "thinking" | "text" | "tool_use"
@@ -681,6 +686,16 @@ async def openai_sse_to_anthropic_sse(
         stop_reason = "tool_use" if saw_tool_calls else _map_finish_reason(finish_reason)
         if not saw_upstream_usage and emitted_chars > 0:
             output_tokens = max(1, emitted_chars // 3)
+        if on_usage is not None:
+            try:
+                on_usage({
+                    "input_tokens": input_tokens,
+                    "cache_read_input_tokens": cache_read_input_tokens,
+                    "cache_creation_input_tokens": cache_creation_input_tokens,
+                    "output_tokens": output_tokens,
+                } if saw_upstream_usage else None)
+            except Exception:
+                pass
         yield _sse_event("message_delta", {
             "type": "message_delta",
             "delta": {

@@ -7,7 +7,7 @@ import asyncio
 import json
 import time
 from datetime import datetime
-from typing import Any, AsyncGenerator, Optional
+from typing import Any, AsyncGenerator, Callable, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
@@ -15,6 +15,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
 from .anthropic import (
+    _extract_anthropic_usage,
     anthropic_error,
     anthropic_to_openai_request,
     estimate_input_tokens,
@@ -167,6 +168,18 @@ def _strip_thinking_nonstream(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
+def _strip_fake_cache(usage: Any) -> None:
+    """剔除上游伪缓存字段 ``prompt_tokens_details.cached_tokens``（恒等于 prompt_tokens - 1）。
+
+    上游给的并非真实缓存命中；若原样透传给 OpenAI 兼容客户端，客户端 SDK 会按它的口径
+    算出「命中 ~99%、未命中 1」，与 Anthropic 路径（已报 0）自相矛盾。就地修改。
+    """
+    if isinstance(usage, dict) and isinstance(usage.get("prompt_tokens_details"), dict):
+        usage["prompt_tokens_details"].pop("cached_tokens", None)
+        if not usage["prompt_tokens_details"]:
+            del usage["prompt_tokens_details"]
+
+
 def _extract_sse_error(text: str) -> Optional[dict[str, Any]]:
     """上游偶尔用 HTTP 200 + SSE error 帧报错（如新会话限流）：摘出第一个 error 对象。"""
     for line in text.splitlines():
@@ -271,6 +284,31 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
     # 串行化 token 刷新（保活定时器与请求 401 路径可能并发）
     refresh_lock = asyncio.Lock()
     stats: dict[str, Any] = {"request_count": 0, "last_error": "", "last_model": ""}
+    # 本次运行内的 token 用量累计（来自上游 usage，不是估算）。
+    # requests：累加了 token 的请求数；unreported_requests：上游没给 usage 的请求
+    # （如流中断/报错，或上游不再附带 usage 帧），这部分 token 未计入、不能当成 0。
+    usage_totals: dict[str, int] = {
+        "requests": 0,
+        "unreported_requests": 0,
+        "input_tokens": 0,
+        "output_tokens": 0,
+        "cache_read_input_tokens": 0,
+        "cache_creation_input_tokens": 0,
+    }
+
+    def _record_usage(usage: Optional[dict[str, Any]]) -> None:
+        """把一次请求的 usage 累加进 usage_totals；usage 为 None 表示上游没给统计。"""
+        if usage is None:
+            usage_totals["unreported_requests"] += 1
+            return
+        if not isinstance(usage, dict):
+            return
+        usage_totals["requests"] += 1
+        for key in ("input_tokens", "output_tokens", "cache_read_input_tokens", "cache_creation_input_tokens"):
+            try:
+                usage_totals[key] += max(0, int(usage.get(key) or 0))
+            except (TypeError, ValueError):
+                pass
 
     @app.on_event("shutdown")
     async def _close_client():
@@ -414,7 +452,7 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
                 logger.warning("上游流式错误 HTTP %s: %s", status, upstream_error)
                 return JSONResponse(status_code=status, content={"error": upstream_error})
             return StreamingResponse(
-                _stream_response(upstream, session_id_value, strip_thinking),
+                _stream_response(upstream, session_id_value, strip_thinking, on_usage=_record_usage),
                 media_type="text/event-stream",
             )
         data = upstream.json()
@@ -423,6 +461,12 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             status = _upstream_error_status(err)
             logger.warning("上游错误 HTTP %s: %s", status, err)
             return JSONResponse(status_code=status, content={"error": err})
+        if isinstance(data.get("usage"), dict) and data["usage"]:
+            _record_usage(_extract_anthropic_usage(data["usage"]))
+        else:
+            _record_usage(None)
+        if isinstance(data, dict):
+            _strip_fake_cache(data.get("usage"))
         return JSONResponse(content=_strip_thinking_nonstream(data))
 
     @app.post("/v1/chat/completions")
@@ -524,6 +568,7 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
                     response_model,
                     strip_thinking=strip_thinking,
                     estimated_input_tokens=est_input_tokens,
+                    on_usage=_record_usage,
                 ),
                 media_type="text/event-stream",
             )
@@ -536,7 +581,12 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             stats["last_error"] = f"Anthropic HTTP {status}: {msg[:200]}"
             err_type = "rate_limit_error" if status == 429 else "api_error"
             return anthropic_error(status, msg, err_type)
-        return JSONResponse(content=openai_to_anthropic_response(data, response_model))
+        converted = openai_to_anthropic_response(data, response_model)
+        if isinstance(data.get("usage"), dict) and data["usage"]:
+            _record_usage(converted.get("usage") or {})
+        else:
+            _record_usage(None)
+        return JSONResponse(content=converted)
 
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request):
@@ -711,6 +761,7 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             "last_model": stats["last_model"],
             "last_error": stats["last_error"],
             "quota": quota,
+            "usage": dict(usage_totals, total_tokens=usage_totals["input_tokens"] + usage_totals["output_tokens"]),
         }
 
     @app.get("/health")
@@ -721,7 +772,10 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
 
 
 async def _stream_response(
-    upstream: httpx.Response, session_id_value: str, strip_thinking: bool = False
+    upstream: httpx.Response,
+    session_id_value: str,
+    strip_thinking: bool = False,
+    on_usage: Optional[Callable[[Optional[dict[str, Any]]], None]] = None,
 ) -> AsyncGenerator[str, None]:
     """转发上游 SSE。
 
@@ -732,6 +786,7 @@ async def _stream_response(
     holding = strip_thinking
     buf = ""
     template: dict[str, Any] = {}
+    last_usage: Optional[dict[str, int]] = None
     try:
         async for line in upstream.aiter_lines():
             if not line:
@@ -752,6 +807,15 @@ async def _stream_response(
                 yield f"data: {payload}\n\n"
                 continue
             template = chunk
+
+            # 上游 vLLM 会在每一个 chunk 都附带上 usage（实测一条流里有 6 帧），
+            # 所以这里只记录「最后一次」usage，等流结束再回调一次，不能每帧都计。
+            chunk_usage = chunk.get("usage")
+            if isinstance(chunk_usage, dict) and chunk_usage:
+                # 先取出真实数值（_extract_anthropic_usage 只认 prompt_tokens 等可信字段），
+                # 再把每帧里恒为 prompt_tokens-1 的伪缓存字段剔掉，避免转发给客户端造成误读
+                last_usage = _extract_anthropic_usage(chunk_usage)
+                _strip_fake_cache(chunk_usage)
 
             # 标准化为 OpenAI 格式
             if "choices" in chunk:
@@ -779,6 +843,15 @@ async def _stream_response(
                     yield _sse_chunk(template, {"content": buf})
                     holding, buf = False, ""
             yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+
+        # 流结束（[DONE] 或自然结束）后，只回调一次最终 usage。
+        # 整条流都没拿到 usage（如客户端中途断开、上游出错结束）也要记一次「未上报」，
+        # 否则这次请求连 requests 都不会计入，统计会漏。
+        if on_usage is not None:
+            try:
+                on_usage(last_usage)
+            except Exception:
+                pass
     finally:
         await upstream.aclose()
 

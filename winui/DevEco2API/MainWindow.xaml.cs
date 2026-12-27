@@ -483,6 +483,7 @@ public sealed partial class MainWindow : Window
             _lastUserName = status.UserName;
             SetAccountUi(status.LoggedIn, status.UserName);
             UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
+            UpdateUsageUi(status.Usage);
             if (status.RequestCount > 0)
             {
                 RequestCountText.Text = $"本次运行已转发 {status.RequestCount} 次请求";
@@ -527,6 +528,31 @@ public sealed partial class MainWindow : Window
             : $"{label} · 重置：{p.ResetTime}";
     }
 
+    /// <summary>根据后端返回的 usage 刷新用量统计卡片；无数据时隐藏（旧后端没有该字段）。</summary>
+    private void UpdateUsageUi(UsageTotals? usage)
+    {
+        if (usage is null)
+        {
+            UsageSection.Visibility = Visibility.Collapsed;
+            return;
+        }
+        UsageSection.Visibility = Visibility.Visible;
+        UsageTotalText.Text = FormatTokenCount(usage.TotalTokens);
+        UsageInputText.Text = FormatTokenCount(usage.InputTokens);
+        UsageOutputText.Text = FormatTokenCount(usage.OutputTokens);
+        UsageCacheReadText.Text = FormatTokenCount(usage.CacheReadInputTokens);
+        UsageCacheCreateText.Text = FormatTokenCount(usage.CacheCreationInputTokens);
+        UsageRequestsText.Text = usage.UnreportedRequests > 0
+            ? $"已统计 {usage.Requests} 次 · 未上报 {usage.UnreportedRequests} 次"
+            : $"已统计 {usage.Requests} 次";
+    }
+
+    /// <summary>用量统计卡片里的数值：小于 100 万显示精确值（带千分位），大数字才缩写为 m / b。</summary>
+    private static string FormatTokenCount(long value)
+    {
+        return value >= 1_000_000 ? FormatTokens(value) : value.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
+    }
+
     /// <summary>剩余不足 3% 红色、不足 10% 橙色，其余使用强调蓝。</summary>
     private static Color QuotaColor(double percentLeft)
     {
@@ -561,6 +587,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
             UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
+            UpdateUsageUi(status.Usage);
         }
         catch (Exception ex)
         {

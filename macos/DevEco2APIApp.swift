@@ -55,6 +55,33 @@ struct BackendStatus: Decodable {
     let last_model: String?
     let last_error: String?
     let quota: QuotaInfo?
+    let usage: UsageTotals?
+}
+
+/// 本次运行内的 token 用量累计（后端从上游 usage 累加，不是估算）。
+/// requests / unreported_requests 统计口径：
+/// - requests：成功从上游拿到 usage 并已累计 token 的请求数；
+/// - unreported_requests：上游没给 usage 的请求（流中断、报错、上游不再附带 usage 帧），
+///   这部分 token 没计入，不能当成 0。
+struct UsageTotals: Decodable {
+    let requests: Int?
+    let unreported_requests: Int?
+    let input_tokens: Int?
+    let output_tokens: Int?
+    let cache_read_input_tokens: Int?
+    let cache_creation_input_tokens: Int?
+    let total_tokens: Int?
+
+    var requestsValue: Int { requests ?? 0 }
+    var unreportedRequestsValue: Int { unreported_requests ?? 0 }
+    var inputValue: Int { input_tokens ?? 0 }
+    var outputValue: Int { output_tokens ?? 0 }
+    // 缓存命中恒为 0 是上游不提供可信缓存数据，不是真的「没有命中」；
+    // UI 上单独标注「上游未提供」，不参与总用量。
+    var cacheReadValue: Int { cache_read_input_tokens ?? 0 }
+    var cacheCreationValue: Int { cache_creation_input_tokens ?? 0 }
+    /// 总用量 = 输入 + 输出（= 上游 prompt_tokens + completion_tokens）
+    var totalValue: Int { total_tokens ?? (inputValue + outputValue) }
 }
 
 struct QuotaInfo: Decodable {
@@ -100,6 +127,7 @@ final class ProxyController: ObservableObject {
     @Published var userName = ""
     @Published var requestCount = 0
     @Published var quota: QuotaInfo?
+    @Published var usage: UsageTotals?
     @Published var isRefreshingQuota = false
     @Published var lastError = ""
     @Published var availableModels: [String] = []
@@ -509,6 +537,7 @@ final class ProxyController: ObservableObject {
             requestCount = st.request_count ?? 0
             lastError = st.last_error ?? ""
             quota = st.quota
+            usage = st.usage
             return true
         } catch {
             return false
@@ -527,6 +556,7 @@ final class ProxyController: ObservableObject {
             guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else { return }
             let st = try JSONDecoder().decode(BackendStatus.self, from: data)
             quota = st.quota
+            usage = st.usage
         } catch {
             appendLog("刷新用量失败: \(error.localizedDescription)")
         }
@@ -699,6 +729,59 @@ struct ContentView: View {
             return String(format: "%.1fb", millions / 1000)
         }
         return String(format: "%.1fm", millions)
+    }
+
+    /// 用量统计卡片里的数值：小数字直接显示精确值，大数字才缩写为 m / b
+    private func formatTokenCount(_ value: Int) -> String {
+        if value >= 1_000_000 {
+            return formatTokens(value)
+        }
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.groupingSeparator = ","
+        f.usesGroupingSeparator = true
+        return f.string(from: NSNumber(value: value)) ?? String(value)
+    }
+
+    /// 用量统计卡片：单行「标签 + [说明] + 数值」
+    @ViewBuilder
+    private func usageBreakdownRow(
+        label: String,
+        value: Int,
+        symbol: String,
+        tint: Color,
+        note: String? = nil
+    ) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 6) {
+            Image(systemName: symbol)
+                .font(.caption)
+                .foregroundStyle(tint)
+                .frame(width: 14)
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let note {
+                Text(note)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+            }
+            Spacer()
+            Text(formatTokenCount(value))
+                .font(.system(.callout, design: .monospaced).weight(.medium))
+                .monospacedDigit()
+                .foregroundStyle(value == 0 ? Color.secondary : Color.primary)
+        }
+    }
+
+    /// 请求数摘要：「已统计 N 次」；有未上报请求时追加说明
+    private func requestSummary(_ u: UsageTotals) -> String {
+        if u.unreportedRequestsValue > 0 {
+            return "已统计 \(u.requestsValue) 次 · 未上报 \(u.unreportedRequestsValue) 次"
+        }
+        return "已统计 \(u.requestsValue) 次"
     }
 
     var body: some View {
@@ -921,6 +1004,58 @@ struct ContentView: View {
                         .padding(6)
                     } label: {
                         Label("用量额度", systemImage: "chart.bar.fill")
+                            .font(.subheadline.weight(.semibold))
+                    }
+                }
+
+                // Usage Statistics Card（本次运行累计，来自后端 /api/status 的 usage）
+                if let u = controller.usage {
+                    GroupBox {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(alignment: .firstTextBaseline) {
+                                Text("总用量")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(formatTokenCount(u.totalValue))
+                                    .font(.system(.title3, design: .rounded).weight(.semibold))
+                                    .monospacedDigit()
+                            }
+                            Divider()
+                            usageBreakdownRow(label: "输入", value: u.inputValue, symbol: "arrow.down.left.circle", tint: .blue)
+                            usageBreakdownRow(label: "输出", value: u.outputValue, symbol: "arrow.up.right.circle", tint: .green)
+                            usageBreakdownRow(
+                                label: "缓存命中",
+                                value: u.cacheReadValue,
+                                symbol: "bolt.circle",
+                                tint: .orange,
+                                note: "上游未提供"
+                            )
+                            usageBreakdownRow(
+                                label: "缓存写入",
+                                value: u.cacheCreationValue,
+                                symbol: "square.and.arrow.down",
+                                tint: .purple,
+                                note: "上游未提供"
+                            )
+                            HStack {
+                                Text("请求")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text(requestSummary(u))
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .monospacedDigit()
+                            }
+                            Text("小字说明：统计为本次运行累计，数据来自上游 usage，非估算；输入、输出、总量为上游真值（输出含思考 tokens）。缓存命中/写入恒为 0 不是真的没命中：上游返回的 cached_tokens 恒等于 prompt_tokens - 1，是伪数据，我们已忽略并不计入总量。上游没给 usage 的请求（如流中断）只计入“未上报”，其 token 不统计。停止服务或重启后清零。")
+                                .font(.caption2)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                        .padding(6)
+                    } label: {
+                        Label("用量统计", systemImage: "chart.line.uptrend.xyaxis")
                             .font(.subheadline.weight(.semibold))
                     }
                 }
