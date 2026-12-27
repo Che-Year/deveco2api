@@ -575,6 +575,53 @@ def main() -> int:
         assert u == {**zeros, "requests": 4, "unreported_requests": 3, "input_tokens": 46, "output_tokens": 22, "total_tokens": 68}, u
         print("[+] 上游 429 / 流式限流拒绝：usage 不变（只统计真正转发出去拿回结果的请求）")
 
+    # ---- 10) 配置持久化：token 刷新只更新 auth，不把用户改过的 model 覆盖回旧值 ----
+    from deveco2api.config import DEFAULT_MODEL, LEGACY_DEFAULT_MODEL, load_config, save_auth_to_config, save_config
+
+    # 10a) 默认模型已切到 1214；旧配置里的 1017（上游已下线）加载时自动迁移
+    assert Config().deveco.model == DEFAULT_MODEL == "DeepSeek-V4.1-Flash-1214", Config().deveco.model
+    assert Config().deveco.thinking_models == [DEFAULT_MODEL, "GLM-5.3"], Config().deveco.thinking_models
+    legacy = Config.from_dict({"deveco": {"model": LEGACY_DEFAULT_MODEL, "thinking_models": ["GLM-5.3", LEGACY_DEFAULT_MODEL]}})
+    assert legacy.deveco.model == DEFAULT_MODEL, legacy.deveco.model
+    assert legacy.deveco.thinking_models == ["GLM-5.3", DEFAULT_MODEL], legacy.deveco.thinking_models
+    print("[+] 默认模型 = DeepSeek-V4.1-Flash-1214，thinking_models 同步；旧配置 1017 加载时迁移")
+
+    # 10b) 内存里是旧快照（model=1017），磁盘上用户已改成 1214 并保存：token 刷新写回的 auth 不能覆盖 model
+    tmpdir4 = Path(tempfile.mkdtemp(prefix="deveco2api-cfgsave-"))
+    cfg_path = tmpdir4 / "config.toml"
+    stale = Config()                                  # 旧快照：默认模型还是 1017 时代的旧对象
+    stale.deveco.model = LEGACY_DEFAULT_MODEL
+    stale.deveco.thinking_models = [LEGACY_DEFAULT_MODEL, "GLM-5.3"]
+    save_config(stale, cfg_path)
+
+    user_cfg = load_config(cfg_path)                  # 用户在桌面端选了 1214 并保存
+    user_cfg.deveco.model = "DeepSeek-V4.1-Flash-1214"
+    user_cfg.deveco.thinking_models = ["DeepSeek-V4.1-Flash-1214", "GLM-5.3"]
+    user_cfg.server.port = 12345
+    save_config(user_cfg, cfg_path)
+
+    # 运行中的后端拿着旧快照：保活/401 刷新 token 后写回 auth
+    stale.deveco.auth.access_token = "new-access-token"
+    stale.deveco.auth.refresh_token = "new-refresh-token"
+    stale.deveco.auth.user_name = "tester"
+    save_auth_to_config(stale, cfg_path)
+
+    after = load_config(cfg_path)
+    assert after.deveco.model == "DeepSeek-V4.1-Flash-1214", f"auth 写回不应覆盖用户选的 model: {after.deveco.model}"
+    assert after.deveco.thinking_models == ["DeepSeek-V4.1-Flash-1214", "GLM-5.3"], after.deveco.thinking_models
+    assert after.server.port == 12345, after.server.port
+    assert after.deveco.auth.access_token == "new-access-token" and after.deveco.auth.refresh_token == "new-refresh-token"
+    assert after.deveco.auth.user_name == "tester"
+    print("[+] save_auth_to_config：旧快照刷新 token 只写 auth，用户的 model=1214/端口不被覆盖回旧值")
+
+    # 10c) 配置文件不存在时退回整份写（新环境初始化）
+    fresh_path = tmpdir4 / "new" / "config.toml"
+    seed = Config()
+    seed.deveco.auth.access_token = "seed-token"
+    save_auth_to_config(seed, fresh_path)
+    assert load_config(fresh_path).deveco.auth.access_token == "seed-token"
+    print("[+] save_auth_to_config：配置文件不存在时正常整份创建")
+
     print("\nALL PASS ✔")
     return 0
 

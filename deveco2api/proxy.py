@@ -24,7 +24,7 @@ from .anthropic import (
     verify_anthropic_api_key,
 )
 from .auth import refresh_access_token_sync
-from .config import Config, save_config
+from .config import Config, save_auth_to_config
 from .id import chat_id, message_id, session_id
 from .logger import setup_logger
 
@@ -398,7 +398,7 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
                 config.deveco.auth.refresh_token = user_info.get("refreshToken", "")
                 config.deveco.auth.user_id = user_info.get("userId", "")
                 config.deveco.auth.user_name = user_info.get("name", "")
-                save_config(config, config_path)
+                save_auth_to_config(config, config_path)
                 logger.info("access_token 刷新成功")
                 return True
             except Exception as e:

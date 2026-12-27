@@ -10,6 +10,16 @@ from typing import Any
 
 import tomli_w
 
+# 默认模型。2026-12 上游把默认从 DeepSeek-V4.1-Flash-1017 换成 DeepSeek-V4.1-Flash-1214
+# （/v1/models 已不再列出 1017）；旧配置里残留的 1017 在加载时按此迁移，避免卡在下线模型上。
+DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1214"
+LEGACY_DEFAULT_MODEL = "DeepSeek-V4.1-Flash-1017"
+DEFAULT_THINKING_MODELS = [DEFAULT_MODEL, "GLM-5.3"]
+
+
+def _migrate_model_name(name: str) -> str:
+    return DEFAULT_MODEL if name == LEGACY_DEFAULT_MODEL else name
+
 
 @dataclass
 class DevEcoAuthConfig:
@@ -47,12 +57,12 @@ class DevEcoConfig:
     jwt_token_check_url: str = "authrouter/auth/api/jwToken/check"
     app_id: str = "1008"
     callback_port: int = 10101
-    model: str = "DeepSeek-V4.1-Flash-1017"
+    model: str = DEFAULT_MODEL
     client: str = "cli"
     project: str = "global"
     user_agent: str = "deveco/0.2.0"
     keepalive_hours: float = 6.0  # token 保活刷新间隔（小时），0=关闭
-    thinking_models: list[str] = field(default_factory=lambda: ["DeepSeek-V4.1-Flash-1017", "GLM-5.3"])  # 流式剥离思维链的模型
+    thinking_models: list[str] = field(default_factory=lambda: list(DEFAULT_THINKING_MODELS))  # 流式剥离思维链的模型
     # session_reuse: 客户端未带 session_id 时复用同一个上游会话。
     # 实测：上游真正会拦的是「新建会话」——约 5 次/分就 429 (UserSessionLimitExceeded)，
     # 而同一会话内连发 64 次（8 并发/17s）全 200；官方口径的 50 次/分是请求配额。
@@ -84,7 +94,7 @@ class DevEcoConfig:
             ),
             app_id=str(data.get("app_id", "1008")),
             callback_port=int(data.get("callback_port", 10101)),
-            model=data.get("model", "DeepSeek-V4.1-Flash-1017"),
+            model=_migrate_model_name(data.get("model") or DEFAULT_MODEL),
             client=data.get("client", "cli"),
             project=data.get("project", "global"),
             user_agent=data.get(
@@ -92,7 +102,9 @@ class DevEcoConfig:
                 "deveco/0.2.0",
             ),
             keepalive_hours=float(data.get("keepalive_hours", 6.0)),
-            thinking_models=list(data.get("thinking_models", ["DeepSeek-V4.1-Flash-1017", "GLM-5.3"])),
+            thinking_models=list(dict.fromkeys(
+                _migrate_model_name(m) for m in (data.get("thinking_models") or DEFAULT_THINKING_MODELS)
+            )),
             session_reuse=bool(data.get("session_reuse", True)),
             session_ttl_minutes=int(data.get("session_ttl_minutes", 30)),
             auto_map_claude_models=bool(data.get("auto_map_claude_models", True)),
@@ -184,3 +196,20 @@ def save_config(config: Config, path: str | Path = "config.toml") -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open("wb") as f:
         tomli_w.dump(config.to_dict(), f)
+
+
+def save_auth_to_config(config: Config, path: str | Path = "config.toml") -> None:
+    """只把 auth token 写回配置文件，不覆盖用户改过的其他设置。
+
+    token 刷新（keepalive / 401 重试 / 登录）时手里的 config 可能是进程启动时的旧快照：
+    用户在桌面端把 model 换成新模型后，旧的整份 save_config 会把 model 写回旧值
+    （实测换成 1214 后又被保活刷新改回 1017）。所以写回前先读磁盘上最新的配置，
+    只替换 auth 部分；读不到就退回整份写。
+    """
+    path = Path(path)
+    try:
+        fresh = load_config(path)
+    except Exception:
+        fresh = config
+    fresh.deveco.auth = config.deveco.auth
+    save_config(fresh, path)

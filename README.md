@@ -16,7 +16,7 @@
 - **Anthropic Messages API 兼容层**（`POST /v1/messages`、`POST /v1/messages/count_tokens`、`x-api-key` + `Bearer` 双鉴权）
 - **流式 Usage / 缓存字段透传**（`input_tokens`、`cache_read_input_tokens`、`cache_creation_input_tokens`、`output_tokens`）
 - **协议模式一键切换**：Anthropic 兼容（不带 `/v1`） / OpenAI 兼容（自动补 `/v1`）
-- **默认适配 `DeepSeek-V4.1-Flash-1017`**（上游实测 1M 上下文 / 128K 输出，默认加入 `thinking_models` 自动剥离思维链）
+- **默认适配 `DeepSeek-V4.1-Flash-1214`**（上游实测 1M 上下文 / 128K 输出，默认加入 `thinking_models` 自动剥离思维链）
 - **`/v1/models` 元数据透传**：透传上游 `context_window`、`max_output_tokens`、`thinking_mode`、`tool_call_mode`
 - **macOS 原生 SwiftUI 桌面端**（内置服务开关、菜单栏常驻、开机自启、定制图标、`.dmg` 打包）
 - **Windows 桌面端（WinUI 3）**：基于 Windows App SDK / WinUI 3 的现代极简界面（云母背景、大圆角卡片、圆角输入框与按钮、胶囊状态、Fluent 图标），自包含打包无需预装 .NET 运行时或 Windows App Runtime；内置无头 Python 网关后端，由 WinUI 3 前端管理启停/登录/日志/配置；保留高 DPI 自适应、小窗口整页滚动与窄窗口重排。Windows 端已统一为 WinUI 3，原 Tkinter 界面不再随仓库发布。
@@ -47,13 +47,13 @@
 ### 配合 ccswitch + Claude Code 使用
 
 1. 打开 **DevEco2API**，点击 **「登录华为账号」** 在浏览器完成 OAuth 授权。
-2. 登录后点击 **「刷新上游模型」**，确认当前模型（默认 `DeepSeek-V4.1-Flash-1017`）。
+2. 登录后点击 **「刷新上游模型」**，确认当前模型（默认 `DeepSeek-V4.1-Flash-1214`）。
 3. 在「兼容协议」中选择：
    - **Anthropic 兼容**：Base URL 为 `http://127.0.0.1:10102`（Claude Code / ccswitch 自动请求 `/v1/messages`）
    - **OpenAI 兼容**：Base URL 为 `http://127.0.0.1:10102/v1`（已自动补上 `/v1`，客户端请求 `/v1/chat/completions`）
 4. 点击 **复制** 将请求地址与 API Key 粘贴到 ccswitch 的自定义供应商配置中即可使用。
 
-> **关于 400k / 1M 上下文显示**：华为 DevEco 上游 `DeepSeek-V4.1-Flash-1017` 实际返回 `context_window = 1048576`（1M）、`output = 131072`（128K）。若客户端（如 betterclaudecodecli / Claude Code）进度条仍显示 `400k`，通常是客户端前端按模型名写死的默认值，不会截断代理层请求；可在客户端或 ccswitch 中手动调整上下文上限。
+> **关于 400k / 1M 上下文显示**：华为 DevEco 上游 `DeepSeek-V4.1-Flash-1214` 实际返回 `context_window = 1048576`（1M）、`output = 131072`（128K）。若客户端（如 betterclaudecodecli / Claude Code）进度条仍显示 `400k`，通常是客户端前端按模型名写死的默认值，不会截断代理层请求；可在客户端或 ccswitch 中手动调整上下文上限。
 
 ### 在 DeepSeek Harness（DSH）中使用图片
 
@@ -71,8 +71,8 @@
         baseURL: http://127.0.0.1:10102/v1
         defaultInput: [text, image]
         models:
-          - id: DeepSeek-V4.1-Flash-1017
-            name: DeepSeek-V4.1-Flash-1017
+          - id: DeepSeek-V4.1-Flash-1214
+            name: DeepSeek-V4.1-Flash-1214
             contextWindow: 1048576
             maxTokens: 131072
             input: [text, image]
@@ -85,7 +85,7 @@
 # 或 --dsh-home <DSH_HOME 目录>
 ```
 
-保存后重启 DeepSeek Harness（或在模型设置中重新选择一次 `deveco / DeepSeek-V4.1-Flash-1017`），再重新添加图片发送。代理层对 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 的图片透传均已有回归测试（`test_mock_upstream.py`、`test_anthropic.py`）。
+保存后重启 DeepSeek Harness（或在模型设置中重新选择一次 `deveco / DeepSeek-V4.1-Flash-1214`），再重新添加图片发送。代理层对 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 的图片透传均已有回归测试（`test_mock_upstream.py`、`test_anthropic.py`）。
 
 ## 配置文件说明
 
@@ -99,10 +99,10 @@
 |--------|--------|------|
 | `server.port` | `10102` | 本地网关监听端口 |
 | `server.api_key` | `sk-deveco2api` | 本地 API 访问密钥（同时支持 `x-api-key` 与 `Bearer`） |
-| `deveco.model` | `DeepSeek-V4.1-Flash-1017` | 默认转发模型 |
+| `deveco.model` | `DeepSeek-V4.1-Flash-1214` | 默认转发模型 |
 | `deveco.session_reuse` | `true` | 复用上游会话，避免新建会话约 5 次/分钟限流 |
 | `deveco.auto_map_claude_models` | `true` | 将 Anthropic `claude-*` 模型名自动映射到 `deveco.model` |
-| `deveco.thinking_models` | `["DeepSeek-V4.1-Flash-1017", "GLM-5.3"]` | 流式自动剥离 `<think>...</think>` 到思维链字段 |
+| `deveco.thinking_models` | `["DeepSeek-V4.1-Flash-1214", "GLM-5.3"]` | 流式自动剥离 `<think>...</think>` 到思维链字段 |
 | `deveco.keepalive_hours` | `6` | 后台定时刷新 `access_token` 间隔（小时） |
 
 ## 命令行运行与自行打包

@@ -17,7 +17,7 @@ from typing import Any, Optional
 
 import requests
 
-from .config import Config, DevEcoAuthConfig, save_config
+from .config import Config, DevEcoAuthConfig, save_auth_to_config
 from .logger import setup_logger
 
 logger = setup_logger("deveco2api.auth")
@@ -317,7 +317,7 @@ def save_login_result(config: Config, result: LoginResult, path: str = "config.t
         user_id=result.user_id,
         user_name=result.user_name,
     )
-    save_config(config, path)
+    save_auth_to_config(config, path)
     logger.info("登录信息已保存到 %s", path)
 
 
@@ -366,7 +366,7 @@ def ensure_auth(config: Config, config_path: str = "config.toml") -> str:
             config.deveco.auth.refresh_token = user_info.get("refreshToken", "")
             config.deveco.auth.user_id = user_info.get("userId", "")
             config.deveco.auth.user_name = user_info.get("name", "")
-            save_config(config, config_path)
+            save_auth_to_config(config, config_path)
             logger.info("access_token 刷新成功")
             return config.deveco.auth.access_token
         except Exception as e:
