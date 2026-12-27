@@ -1077,10 +1077,6 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                             }
-                            Text("小字说明：统计为本次运行累计，数据来自上游 usage，非估算；输入、输出、总量为上游真值（输出含思考 tokens）。缓存命中/写入恒为 0 不是真的没命中：上游返回的 cached_tokens 恒等于 prompt_tokens - 1，是伪数据，我们已忽略并不计入总量。上游没给 usage 的请求（如流中断）只计入“未上报”，其 token 不统计。停止服务或重启后清零。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(6)
                     } label: {
