@@ -421,13 +421,13 @@ final class ProxyController: ObservableObject {
 
     func restartServer() {
         stopServer()
-        Task {
+        Task { @MainActor in
             try? await Task.sleep(nanoseconds: 500_000_000)
             startServer()
         }
     }
 
-    /// 从「刷新上游模型」菜单选定模型后立即持久化到 config.toml 并让服务用新模型。
+    /// 从下拉菜单选定模型后立即持久化到 config.toml 并让服务用新模型。
     /// 以前选中只改内存里的 settings.model 不保存，重启 App / 重新加载配置后就会变回旧模型；
     /// 同时运行中的后端仍持有旧 config 快照，token 刷新写回配置时会用旧 model 覆盖磁盘。
     func selectModel(_ model: String) {
@@ -436,7 +436,13 @@ final class ProxyController: ObservableObject {
         settings.model = trimmed
         saveSettingsToConfig()
         appendLog("已选择模型：\(trimmed)（已保存到配置）")
-        if isRunning {
+        restartServerIfActive()
+    }
+
+    /// 选模型/随机 Key 之后让运行中的服务用新配置生效；服务原本没在跑就保持停止。
+    /// 重启中（isStarting）也算在跑，否则「启动后立刻选模型」会丢掉这次重启。
+    func restartServerIfActive() {
+        if isRunning || isStarting || serverProcess != nil {
             restartServer()
         }
     }
@@ -654,9 +660,7 @@ final class ProxyController: ObservableObject {
         let rand = (0..<24).compactMap { _ in chars.randomElement() }
         settings.apiKey = "sk-deveco-\(String(rand))"
         saveSettingsToConfig()
-        if isRunning {
-            restartServer()
-        }
+        restartServerIfActive()
     }
 
     func appendLog(_ text: String, newline: Bool = true) {
@@ -673,6 +677,89 @@ final class ProxyController: ObservableObject {
 }
 
 // MARK: - Views
+
+/// 模型下拉按钮（对齐 Windows PR #3 的修复）：常显、固定大小、居中圆角箭头。
+/// - 启动后还没「刷新上游模型」时，菜单里只有当前模型一项（空则显示禁用占位项）；
+/// - 刷新成功后菜单换成上游模型列表，所选模型走 selectModel（保存 config.toml + 运行中则重启）。
+/// - 下拉是即时弹出，所以入口在 availableModels 为空时也始终可用。
+struct ModelPickerButton: View {
+    @ObservedObject var controller: ProxyController
+    @State private var isHovering = false
+    @State private var isPressed = false
+
+    private enum Palette {
+        static let normalFill = Color(nsColor: .controlBackgroundColor)
+        static let normalStroke = Color(nsColor: .separatorColor)
+        static let hoverFill = Color.accentColor.opacity(0.14)
+        static let pressedFill = Color.accentColor.opacity(0.24)
+    }
+
+    var body: some View {
+        Menu {
+            menuContent
+        } label: {
+            Image(systemName: "chevron.down")
+                .font(.system(size: 11, weight: .semibold))
+                .foregroundStyle(isHovering || isPressed ? Color.accentColor : Color.secondary)
+                .frame(width: 40, height: 30)
+                .background(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .fill(currentFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 7, style: .continuous)
+                        .stroke(currentStroke, lineWidth: 1)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                .onHover { hovering in
+                    isHovering = hovering
+                }
+                .simultaneousGesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in isPressed = true }
+                        .onEnded { _ in isPressed = false }
+                )
+        }
+        .menuStyle(.borderlessButton)
+        .menuIndicator(.hidden)
+        .fixedSize()
+        .help("选择上游模型")
+        .accessibilityLabel("选择上游模型")
+        .accessibilityIdentifier("model-picker-button")
+    }
+
+    private var currentFill: Color {
+        if isPressed { return Palette.pressedFill }
+        if isHovering { return Palette.hoverFill }
+        return Palette.normalFill
+    }
+
+    private var currentStroke: Color {
+        if isPressed || isHovering { return Color.accentColor.opacity(0.55) }
+        return Palette.normalStroke
+    }
+
+    @ViewBuilder
+    private var menuContent: some View {
+        if controller.availableModels.isEmpty {
+            let current = controller.settings.model.trimmingCharacters(in: .whitespacesAndNewlines)
+            if current.isEmpty {
+                Button("请先输入模型或刷新列表") {}
+                    .disabled(true)
+            } else {
+                Button(current) {
+                    controller.selectModel(current)
+                }
+            }
+        } else {
+            ForEach(controller.availableModels, id: \.self) { model in
+                Button(model) {
+                    controller.selectModel(model)
+                }
+            }
+        }
+    }
+}
 
 struct CopyRow: View {
     let label: String
@@ -919,19 +1006,8 @@ struct ContentView: View {
                                 TextField("输入或选择模型 ID（如 DeepSeek-V4.1-Flash-1214）", text: $controller.settings.model)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(.body, design: .monospaced))
-                                if !controller.availableModels.isEmpty {
-                                    Menu {
-                                        ForEach(controller.availableModels, id: \.self) { m in
-                                            Button(m) {
-                                                controller.selectModel(m)
-                                            }
-                                        }
-                                    } label: {
-                                        Image(systemName: "chevron.down.circle")
-                                    }
-                                    .menuStyle(.borderlessButton)
-                                    .frame(width: 24)
-                                }
+                                    .onSubmit { controller.selectModel(controller.settings.model) }
+                                ModelPickerButton(controller: controller)
                                 Button(action: { controller.copyToClipboard(controller.settings.model, field: "model") }) {
                                     Label(
                                         controller.copiedField == "model" ? "已复制" : "复制",
