@@ -28,6 +28,7 @@ public sealed partial class MainWindow : Window
     private bool _saving;
     private bool _loginInProgress;
     private bool _configReadOnlyNoticeShown;
+    private bool _hasUpstreamModels;
     private string _lastUserName = "";
     private bool _lastLoggedIn;
 
@@ -217,6 +218,7 @@ public sealed partial class MainWindow : Window
             PortBox.IsEnabled = false;
             ApiKeyBox.IsEnabled = false;
             ModelBox.IsEnabled = false;
+            ModelDropDownButton.IsEnabled = false;
             SessionReuseCheck.IsEnabled = false;
             AutoMapCheck.IsEnabled = false;
             PassThroughImagesCheck.IsEnabled = false;
@@ -658,6 +660,15 @@ public sealed partial class MainWindow : Window
         ApplyProtocolTexts();
     }
 
+    private async Task SelectModelAsync(string modelId)
+    {
+        if (_store.IsReadOnly || _saving) return;
+        var id = modelId?.Trim() ?? "";
+        if (id.Length == 0) return;
+        ModelBox.Text = id;
+        await SaveSettingsAndRestartAsync();
+    }
+
     private async void RefreshModelsButton_Click(object sender, RoutedEventArgs e)
     {
         if (!_backend.IsRunning)
@@ -682,18 +693,32 @@ public sealed partial class MainWindow : Window
                 // 重启程序后又回到旧模型；运行中的后端也可能用旧 config 快照把 model 写回旧值
                 item.Click += async (_, _) =>
                 {
-                    ModelBox.Text = id;
-                    await SaveSettingsAndRestartAsync();
+                    await SelectModelAsync(id);
                 };
                 flyout?.Items.Add(item);
             }
-            ModelDropDownButton.Visibility = Visibility.Visible;
+            _hasUpstreamModels = true;
             AppendLogLine($"已获取 {ids.Count} 个可用模型: {string.Join(", ", ids)}");
         }
         catch (Exception ex)
         {
             AppendLogLine("拉取模型列表失败: " + ex.Message);
         }
+    }
+
+    private void ModelsFlyout_Opening(object sender, object e)
+    {
+        if (_hasUpstreamModels || sender is not MenuFlyout flyout) return;
+        flyout.Items.Clear();
+        var current = ModelBox.Text.Trim();
+        if (current.Length == 0)
+        {
+            flyout.Items.Add(new MenuFlyoutItem { Text = "请先输入模型或刷新列表", IsEnabled = false });
+            return;
+        }
+        var item = new MenuFlyoutItem { Text = current };
+        item.Click += async (_, _) => await SelectModelAsync(current);
+        flyout.Items.Add(item);
     }
 
     // ------------------------------------------------------------------

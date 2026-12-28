@@ -176,12 +176,54 @@
                                         </Grid.ColumnDefinitions>
                                         <TextBox x:Name="ModelBox" Style="{StaticResource InputStyle}"
                                                  FontFamily="Consolas" TextWrapping="NoWrap" VerticalAlignment="Center" />
-                                        <DropDownButton x:Name="ModelDropDownButton" Grid.Column="1" Visibility="Collapsed"
-                                                        CornerRadius="11" Padding="9,8" MinHeight="40" VerticalAlignment="Center"
-                                                        ToolTipService.ToolTip="选择上游模型">
-                                            <FontIcon Glyph="&#xE70D;" FontSize="11" />
+                                        <DropDownButton x:Name="ModelDropDownButton" Grid.Column="1"
+                                                        CornerRadius="11" Width="40" Height="40" Padding="0" VerticalAlignment="Center"
+                                                        ToolTipService.ToolTip="选择上游模型"
+                                                        AutomationProperties.Name="选择上游模型">
+                                            <DropDownButton.Template>
+                                                <ControlTemplate TargetType="DropDownButton">
+                                                    <Grid x:Name="RootGrid"
+                                                          Background="{TemplateBinding Background}"
+                                                          BorderBrush="{TemplateBinding BorderBrush}"
+                                                          BorderThickness="{TemplateBinding BorderThickness}"
+                                                          CornerRadius="{TemplateBinding CornerRadius}"
+                                                          BackgroundSizing="{TemplateBinding BackgroundSizing}">
+                                                        <VisualStateManager.VisualStateGroups>
+                                                            <VisualStateGroup x:Name="CommonStates">
+                                                                <VisualState x:Name="Normal" />
+                                                                <VisualState x:Name="PointerOver">
+                                                                    <VisualState.Setters>
+                                                                        <Setter Target="RootGrid.Background" Value="{ThemeResource ButtonBackgroundPointerOver}" />
+                                                                        <Setter Target="RootGrid.BorderBrush" Value="{ThemeResource ButtonBorderBrushPointerOver}" />
+                                                                        <Setter Target="ChevronIcon.Foreground" Value="{ThemeResource ButtonForegroundPointerOver}" />
+                                                                    </VisualState.Setters>
+                                                                </VisualState>
+                                                                <VisualState x:Name="Pressed">
+                                                                    <VisualState.Setters>
+                                                                        <Setter Target="RootGrid.Background" Value="{ThemeResource ButtonBackgroundPressed}" />
+                                                                        <Setter Target="RootGrid.BorderBrush" Value="{ThemeResource ButtonBorderBrushPressed}" />
+                                                                        <Setter Target="ChevronIcon.Foreground" Value="{ThemeResource ButtonForegroundPressed}" />
+                                                                    </VisualState.Setters>
+                                                                </VisualState>
+                                                                <VisualState x:Name="Disabled">
+                                                                    <VisualState.Setters>
+                                                                        <Setter Target="RootGrid.Background" Value="{ThemeResource ButtonBackgroundDisabled}" />
+                                                                        <Setter Target="RootGrid.BorderBrush" Value="{ThemeResource ButtonBorderBrushDisabled}" />
+                                                                        <Setter Target="ChevronIcon.Foreground" Value="{ThemeResource ButtonForegroundDisabled}" />
+                                                                    </VisualState.Setters>
+                                                                </VisualState>
+                                                            </VisualStateGroup>
+                                                        </VisualStateManager.VisualStateGroups>
+                                                        <!-- 自定义模板替换了默认 ChevronIcon；不设置 Content，只保留这一个居中箭头。 -->
+                                                        <FontIcon x:Name="ChevronIcon" Glyph="&#xE70D;" FontSize="11"
+                                                                  Foreground="{TemplateBinding Foreground}"
+                                                                  HorizontalAlignment="Center" VerticalAlignment="Center"
+                                                                  AutomationProperties.AccessibilityView="Raw" />
+                                                    </Grid>
+                                                </ControlTemplate>
+                                            </DropDownButton.Template>
                                             <DropDownButton.Flyout>
-                                                <MenuFlyout x:Name="ModelsFlyout" Placement="BottomEdgeAlignedRight" />
+                                                <MenuFlyout x:Name="ModelsFlyout" Placement="BottomEdgeAlignedRight" Opening="ModelsFlyout_Opening" />
                                             </DropDownButton.Flyout>
                                         </DropDownButton>
                                         <Button x:Name="CopyModelButton" Grid.Column="2" Style="{StaticResource SoftButtonStyle}"
