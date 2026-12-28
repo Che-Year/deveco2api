@@ -23,3 +23,4 @@ winui/DevEco2API.Launcher/.build-tools/
 
 # macOS
 .DS_Store
+.cache/

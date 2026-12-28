@@ -167,7 +167,14 @@ final class ProxyController: ObservableObject {
             self.backendDir = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
         }
 
-        // 解析 Python 解释器路径：支持记录的 repo venv、bundle 内 venv、或系统 python3
+        // 解析 Python 解释器路径：打包的 universal2 App 自带 arm64 运行时
+        // （Contents/Resources/python-arm64/bin/python3.13），在 Apple Silicon 上优先用它；
+        // x86_64 仍沿用原来的顺序：记录的 repo venv → bundle 内 venv → 系统 python3。
+        let bundledArm64Python = resources?.appendingPathComponent("python-arm64/bin/python3.13")
+        let bundledArm64Available: Bool = {
+            guard let bundledArm64Python else { return false }
+            return fm.isExecutableFile(atPath: bundledArm64Python.path)
+        }()
         var chosenPython = URL(fileURLWithPath: "/usr/bin/python3")
         let recordedPythonURL: URL? = {
             guard let pathURL = resources?.appendingPathComponent("python_path.txt"),
@@ -177,12 +184,23 @@ final class ProxyController: ObservableObject {
             let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
             return trimmed.isEmpty ? nil : URL(fileURLWithPath: trimmed)
         }()
-        let candidates: [URL?] = [
+        #if arch(arm64)
+        // Apple Silicon 原生切片：x86_64 的 .venv / python_path.txt（在 Intel 上构建时写入）
+        // 在无 Rosetta 的 arm64 机器上无法运行，且依赖可能缺 arm64 版本，故 bundle 内运行时最优先。
+        let prefersBundledArm64 = true
+        #else
+        let prefersBundledArm64 = false
+        #endif
+        var candidates: [URL?] = []
+        if prefersBundledArm64 && bundledArm64Available {
+            candidates.append(bundledArm64Python)
+        }
+        candidates.append(contentsOf: [
             recordedPythonURL,
             backendDir.appendingPathComponent(".venv/bin/python"),
             URL(fileURLWithPath: "/opt/anaconda3/bin/python3"),
             URL(fileURLWithPath: "/usr/local/bin/python3"),
-        ]
+        ])
         for case let candidate? in candidates {
             if fm.isExecutableFile(atPath: candidate.path) {
                 chosenPython = candidate
@@ -204,6 +222,9 @@ final class ProxyController: ObservableObject {
         appendLog("工作配置: \(configURL.path)")
         appendLog("后端目录: \(backendDir.path)")
         appendLog("Python: \(pythonURL.path)")
+        if let arm64P = bundledArm64Python, bundledArm64Available {
+            appendLog("内置 arm64 Python: \(arm64P.path)")
+        }
 
         if settings.autoStart {
             startServer()

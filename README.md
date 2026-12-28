@@ -116,15 +116,21 @@ uv run main.py --lazy-auth
 uv run main.py --login
 ```
 
-### 打包 macOS（APP + DMG）
+### 打包 macOS（APP + DMG，universal2：Intel x86_64 + Apple Silicon arm64）
 
 ```bash
 chmod +x scripts/build_mac_app.sh
 ./scripts/build_mac_app.sh
-# 产物：dist/DevEco2API.app 与 dist/DevEco2API-macOS.dmg
+# 产物：dist/DevEco2API.app 与 dist/DevEco2API-macOS.dmg（前端为 x86_64+arm64 universal2）
 ```
 
-> 注意：在他人机器上直接运行打包好的 `.app` 时，请确保本机具备 Python 3.13 环境与依赖（或通过本仓库源码运行 `scripts/build_mac_app.sh` 重新打包）。
+`scripts/build_mac_app.sh` 默认同时准备 arm64 后端运行时并塞进 `Contents/Resources/python-arm64/`：从固定版本 sha256 校验的 [python-build-standalone](https://github.com/astral-sh/python-build-standalone) 3.13.18（`cpython-3.13.18+20261215-aarch64-apple-darwin-install_only_stripped`）解出 arm64 Python 3.13，再按 `uv.lock` 的锁版本用 `uv pip install --python-platform aarch64-apple-darwin` 交叉安装 arm64 依赖（不需要在 arm64 机器上执行；脚本会逐个校验所有 Mach-O 都是 arm64）。需要 `uv` 与 `curl`。Apple Silicon 机器直接双击 DMG 打开即可；Intel 机器用 x86_64 切片（沿用本机 `.venv` 或 `python_path.txt`）。
+
+- 只出 x86_64（跳过 arm64 运行时）：`DE2A_BUILD_ARM64=0 ./scripts/build_mac_app.sh`
+- 运行时下载地址/哈希可覆盖：`DE2A_ARM64_PY_URL` / `DE2A_ARM64_PY_SHA256`；离线环境可用 `DE2A_REQUIREMENTS=<requirements.txt>` 传入依赖清单
+- 缓存目录：`.cache/macos-arm64-python/`（tarball、解包 Python、`requirements-arm64.txt`、安装后的 site-packages）
+
+> 注意：arm64 运行时是随 App 自带的 Python，不是 x86_64 的 `.venv`；Apple Silicon 上如果拿的是旧版只含 x86_64 的 DMG，系统会要求安装 Rosetta，重新用当前脚本打包即可获得 universal2。
 
 ### 打包 Windows（EXE）
 
