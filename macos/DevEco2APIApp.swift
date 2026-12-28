@@ -31,7 +31,7 @@ struct AppSettings: Equatable {
     var host: String = "127.0.0.1"
     var port: String = "10102"
     var apiKey: String = "sk-deveco2api"
-    var model: String = "DeepSeek-V4.1-Flash-1017"
+    var model: String = "DeepSeek-V4.1-Flash-1214"
     var sessionReuse: Bool = true
     var autoMapClaude: Bool = true
     var passThroughImages: Bool = false
@@ -424,6 +424,20 @@ final class ProxyController: ObservableObject {
         Task {
             try? await Task.sleep(nanoseconds: 500_000_000)
             startServer()
+        }
+    }
+
+    /// 从「刷新上游模型」菜单选定模型后立即持久化到 config.toml 并让服务用新模型。
+    /// 以前选中只改内存里的 settings.model 不保存，重启 App / 重新加载配置后就会变回旧模型；
+    /// 同时运行中的后端仍持有旧 config 快照，token 刷新写回配置时会用旧 model 覆盖磁盘。
+    func selectModel(_ model: String) {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        settings.model = trimmed
+        saveSettingsToConfig()
+        appendLog("已选择模型：\(trimmed)（已保存到配置）")
+        if isRunning {
+            restartServer()
         }
     }
 
@@ -902,14 +916,14 @@ struct ContentView: View {
                                 .font(.caption)
                             }
                             HStack(spacing: 8) {
-                                TextField("输入或选择模型 ID（如 deepseek-v3.2-1017）", text: $controller.settings.model)
+                                TextField("输入或选择模型 ID（如 DeepSeek-V4.1-Flash-1214）", text: $controller.settings.model)
                                     .textFieldStyle(.roundedBorder)
                                     .font(.system(.body, design: .monospaced))
                                 if !controller.availableModels.isEmpty {
                                     Menu {
                                         ForEach(controller.availableModels, id: \.self) { m in
                                             Button(m) {
-                                                controller.settings.model = m
+                                                controller.selectModel(m)
                                             }
                                         }
                                     } label: {
@@ -1063,10 +1077,6 @@ struct ContentView: View {
                                     .foregroundStyle(.secondary)
                                     .monospacedDigit()
                             }
-                            Text("小字说明：统计为本次运行累计，数据来自上游 usage，非估算；输入、输出、总量为上游真值（输出含思考 tokens）。缓存命中/写入恒为 0 不是真的没命中：上游返回的 cached_tokens 恒等于 prompt_tokens - 1，是伪数据，我们已忽略并不计入总量。上游没给 usage 的请求（如流中断）只计入“未上报”，其 token 不统计。停止服务或重启后清零。")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(6)
                     } label: {

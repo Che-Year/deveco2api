@@ -12,10 +12,8 @@ Windows 端已统一使用 **WinUI 3（Windows App SDK）** 现代界面；旧�
 ## 功能
 
 - 一键启停本地 OpenAI & Anthropic 兼容网关（默认 `http://127.0.0.1:10102`）
-- 云母（Mica）背景 + 半透明白色卡片 + 自定义融合标题栏；大圆角卡片（22）、圆角按钮（12）与输入框（11），标题栏不显示版本号
-- ccswitch 连接信息区：一键复制 **Base URL**、**API Key**（可随机生成）、**默认模型**（圆角下拉框和单个居中箭头从启动起始终可见；刷新前展开显示当前模型，刷新 `/v1/models` 后选择上游模型，仍可在输入框手动编辑）
-- 用量额度区：展示剩余比例、已用/总量、重置时间，并支持手动刷新；仅展示状态，不暴露任何 token
-- 本次运行用量：统计已转发请求及上游已上报、未上报用量，只展示统计，不暴露任何 token
+- 云母（Mica）背景 + 半透明白色卡片 + 自定义融合标题栏；大圆角卡片（22）、圆角按钮（12）与输入框（11）
+- ccswitch 连接信息区：一键复制 **Base URL**、**API Key**（可随机生成）、**默认模型**（支持刷新 `/v1/models` 下拉选择）
 - 华为账号 OAuth 登录 / 重新登录（`main.py --force-login`）与状态展示
 - 代理设置：端口（数字居中显示）、会话复用、自动映射 claude-* 模型、图片模态透传、启动时自动启动服务、开机自动启动（HKCU Run）
 - 可折叠运行日志（等宽字体、可选中复制、自动滚底、清空）
@@ -38,7 +36,7 @@ Windows 端已统一使用 **WinUI 3（Windows App SDK）** 现代界面；旧�
 - **配置损坏只读保护**：如果 `config.toml` 解析失败，WinUI 进入只读模式并弹窗提示，禁用保存/启动/登录/自启等操作，绝不覆盖原文件。请修复该文件，或备份后删除并重启 DevEco2API。
 - **图片模态透传生效方式**：勾选后点击“保存并重启服务”写入并向后端重启才会生效（界面已有提示，日志会打印 `pass_through_images` 值）。
 - **开机自启**：注册表项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\DevEco2API` 的值为当前界面主程序路径（带引号，支持含空格/中文路径）；ZIP 版移动目录后再次启动会自动更新路径。
-- **从旧版 Tkinter 升级**：退出旧程序避免端口冲突，直接运行新的 `DevEco2API-Windows.exe` 或 ZIP 版 `DevEco2API.exe`；已有 `%APPDATA%\DevEco2API\config.toml` 和登录态直接复用，无需重新登录。旧快捷方式可替换或删除；旧安装文件无需卸载。
+- **从旧版 Tkinter 升级**：退出旧程序避免端口冲突，直接运行新的 `DevEco2API-WinUI3-OneClick.exe` 或 ZIP 版 `DevEco2API.exe`；已有 `%APPDATA%\DevEco2API\config.toml` 和登录态直接复用，无需重新登录。旧快捷方式可替换或删除；旧安装文件无需卸载。
 
 ## 构建与发布
 
@@ -49,16 +47,14 @@ powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet
 # 产物：
 #   dist\DevEco2API-WinUI3\                   （解压即用的 WinUI 3 目录）
 #   dist\DevEco2API-WinUI3-Windows-x64.zip
-#   dist\DevEco2API-Windows.exe
+#   dist\DevEco2API-WinUI3-OneClick.exe
 #   dist\DevEco2API-Backend\                  （无头后端，会被放入 zip 的 backend\）
 ```
 
 - 仅重建单文件 EXE（需先有 zip）：`powershell -ExecutionPolicy Bypass -File scripts\build_winui_oneclick.ps1 -Dotnet "C:\Program Files\dotnet\dotnet.exe"`
 - 构建脚本会自动从 7-zip.org 下载 7-Zip 26.04 `7zr.exe` 到 `.build-tools\` 并校验固定 SHA256：`256feca8e274e5da655e2a284fabafd9f554365eb164862089dacd4e8276d282`；不匹配则构建失败。需要升级 7-Zip 时请显式更新脚本中的期望哈希。
 - `dotnet publish` 对非打包 WinUI 3 项目可能不复制 `App.xbf` / `MainWindow.xbf` / `DevEco2API.pri`；`build_winui_release.ps1` 已用完整 build 输出覆盖 publish 目录来规避此问题。
-- `.github/workflows/build.yml` 仅保留 macOS 与 Windows（WinUI 3）两项构建，Windows 任务固定 PyInstaller 版本并上传 ZIP + `DevEco2API-Windows.exe`。
-
-版本号以仓库根目录 [pyproject.toml](../pyproject.toml) 的 `[project].version` 为准，macOS 的 `CFBundleShortVersionString` / `CFBundleVersion` 与 Windows 启动器项目的 `Version` 保持相同，当前为 `1.2.3`。
+- `.github/workflows/build.yml` 仅保留 macOS 与 Windows（WinUI 3）两项构建，Windows 任务固定 PyInstaller 版本并上传 ZIP + OneClick EXE。
 
 ## 回归测试
 
@@ -71,4 +67,4 @@ powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet
 .venv\Scripts\python.exe test_login_relay.py
 ```
 
-WinUI 前端的手动验收清单：独立目录首次/二次启动 `DevEco2API-Windows.exe`、端口文字居中、保存设置保留 token、损坏配置只读、开机自启路径与引号（含中文/空格路径）、服务启停与日志、关闭窗口后后端退出。
+WinUI 前端的手动验收清单：独立目录首次/二次启动 OneClick EXE、端口文字居中、保存设置保留 token、损坏配置只读、开机自启路径与引号（含中文/空格路径）、服务启停与日志、关闭窗口后后端退出。

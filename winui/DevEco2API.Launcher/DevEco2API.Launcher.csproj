@@ -11,9 +11,9 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <Nullable>enable</Nullable>
     <ImplicitUsings>enable</ImplicitUsings>
-    <AssemblyName>DevEco2API-Windows</AssemblyName>
+    <AssemblyName>DevEco2API-WinUI3-OneClick</AssemblyName>
     <ApplicationIcon>..\DevEco2API\Assets\AppIcon.ico</ApplicationIcon>
-    <Version>1.2.3</Version>
+    <Version>1.3.0</Version>
     <SuppressTrimAnalysisWarnings>true</SuppressTrimAnalysisWarnings>
   </PropertyGroup>
   <ItemGroup>

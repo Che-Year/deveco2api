@@ -9,6 +9,17 @@ using Tomlyn.Serialization;
 
 namespace DevEco2API.Services;
 
+/// <summary>配置默认值。上游 2026-12 起默认模型为 DeepSeek-V4.1-Flash-1214，旧的 1017 已不在上游模型列表里。</summary>
+public static class ConfigDefaults
+{
+    public const string DefaultModel = "DeepSeek-V4.1-Flash-1214";
+    public const string LegacyDefaultModel = "DeepSeek-V4.1-Flash-1017";
+
+    /// <summary>旧默认模型 1017 已下线，读取时按新默认迁移，避免配置停在不可用模型上。</summary>
+    public static string MigrateModel(string? model) =>
+        string.IsNullOrWhiteSpace(model) || model == LegacyDefaultModel ? DefaultModel : model;
+}
+
 public sealed class ServerConfigModel
 {
     [TomlPropertyName("host")] public string Host { get; set; } = "127.0.0.1";
@@ -33,12 +44,12 @@ public sealed class DevecoConfigModel
     [TomlPropertyName("jwt_token_check_url")] public string JwtTokenCheckUrl { get; set; } = "authrouter/auth/api/jwToken/check";
     [TomlPropertyName("app_id")] public string AppId { get; set; } = "1008";
     [TomlPropertyName("callback_port")] public int CallbackPort { get; set; } = 10101;
-    [TomlPropertyName("model")] public string Model { get; set; } = "DeepSeek-V4.1-Flash-1017";
+    [TomlPropertyName("model")] public string Model { get; set; } = ConfigDefaults.DefaultModel;
     [TomlPropertyName("client")] public string Client { get; set; } = "cli";
     [TomlPropertyName("project")] public string Project { get; set; } = "global";
     [TomlPropertyName("user_agent")] public string UserAgent { get; set; } = "deveco/0.2.0";
     [TomlPropertyName("keepalive_hours")] public double KeepaliveHours { get; set; } = 6.0;
-    [TomlPropertyName("thinking_models")] public List<string> ThinkingModels { get; set; } = new() { "DeepSeek-V4.1-Flash-1017", "GLM-5.3" };
+    [TomlPropertyName("thinking_models")] public List<string> ThinkingModels { get; set; } = new() { ConfigDefaults.DefaultModel, "GLM-5.3" };
     [TomlPropertyName("session_reuse")] public bool SessionReuse { get; set; } = true;
     [TomlPropertyName("session_ttl_minutes")] public int SessionTtlMinutes { get; set; } = 30;
     [TomlPropertyName("auto_map_claude_models")] public bool AutoMapClaudeModels { get; set; } = true;
@@ -159,7 +170,15 @@ public sealed class ConfigStore
         if (string.IsNullOrWhiteSpace(model.Server.Host)) model.Server.Host = "127.0.0.1";
         if (model.Server.Port <= 0) model.Server.Port = 10102;
         if (string.IsNullOrWhiteSpace(model.Server.ApiKey)) model.Server.ApiKey = "sk-deveco2api";
-        if (string.IsNullOrWhiteSpace(model.Deveco.Model)) model.Deveco.Model = "DeepSeek-V4.1-Flash-1017";
+        model.Deveco.Model = ConfigDefaults.MigrateModel(model.Deveco.Model);
+        if (model.Deveco.ThinkingModels.Count > 0)
+        {
+            var migrated = model.Deveco.ThinkingModels
+                .Select(m => m == ConfigDefaults.LegacyDefaultModel ? ConfigDefaults.DefaultModel : m)
+                .Distinct()
+                .ToList();
+            model.Deveco.ThinkingModels = migrated;
+        }
         return model;
     }
 
@@ -215,11 +234,13 @@ public sealed class ConfigStore
             throw new InvalidOperationException("现有配置文件无法解析，已取消保存以保护原文件: " + ex.Message, ex);
         }
 
+        // 旧默认模型 1017 已下线：用户手选的旧值也按新默认保存，避免写回一个不可用模型
+        var effective = settings with { Model = ConfigDefaults.MigrateModel(settings.Model) };
         string patched;
         AppConfigModel parsed;
         try
         {
-            patched = ConfigTextPatcher.Apply(raw, settings);
+            patched = ConfigTextPatcher.Apply(raw, effective);
             parsed = ParseAndNormalize(patched);
         }
         catch (Exception ex)
@@ -228,12 +249,12 @@ public sealed class ConfigStore
             throw new InvalidOperationException("生成新配置失败，已取消保存以保护原文件: " + ex.Message, ex);
         }
 
-        if (parsed.Server.Port != settings.Port ||
-            parsed.Server.ApiKey != settings.ApiKey ||
-            parsed.Deveco.Model != settings.Model ||
-            parsed.Deveco.SessionReuse != settings.SessionReuse ||
-            parsed.Deveco.AutoMapClaudeModels != settings.AutoMapClaudeModels ||
-            parsed.Deveco.PassThroughImages != settings.PassThroughImages)
+        if (parsed.Server.Port != effective.Port ||
+            parsed.Server.ApiKey != effective.ApiKey ||
+            parsed.Deveco.Model != effective.Model ||
+            parsed.Deveco.SessionReuse != effective.SessionReuse ||
+            parsed.Deveco.AutoMapClaudeModels != effective.AutoMapClaudeModels ||
+            parsed.Deveco.PassThroughImages != effective.PassThroughImages)
         {
             throw new InvalidOperationException("写回校验失败：配置内容与界面设置不一致，已取消保存。");
         }

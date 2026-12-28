@@ -4,7 +4,6 @@ param(
 )
 
 # Build a single one-click EXE for the WinUI 3 app.
-# Output: dist\DevEco2API-Windows.exe; this script keeps its existing filename for compatibility.
 # Prerequisite: the published folder dist\DevEco2API-WinUI3 from scripts\build_winui_release.ps1.
 $ErrorActionPreference = "Stop"
 # 见 build_winui_release.ps1：Windows PowerShell 5.1 会把原生命令的 stderr 日志当成
@@ -59,10 +58,7 @@ if (Test-Path $Payload) { Remove-Item -Force $Payload }
 # $Payload is an absolute path, so the archive is written outside $PublishDir while cwd is there.
 Push-Location $PublishDir
 try {
-    # Windows PowerShell can mistake a relative dot-directory executable path for a module name.
-    # Start the already SHA256-verified compressor via Start-Process; check only its exit code.
-    $zipProcess = Start-Process -FilePath $SevenZip -ArgumentList @("a", "-t7z", "-mx=9", "-ms=on", "-mmt=on", "-bso0", "-bsp0", ('"' + $Payload + '"'), ".") -NoNewWindow -PassThru -Wait
-    $LASTEXITCODE = $zipProcess.ExitCode
+    & $SevenZip a -t7z -mx=9 -ms=on -mmt=on -bso0 -bsp0 $Payload .
     if ($LASTEXITCODE -ne 0) { throw "7zr compression failed (exit $LASTEXITCODE)" }
 } finally {
     Pop-Location
@@ -87,9 +83,9 @@ Write-Host "==> Building one-click WinUI 3 launcher (single self-contained EXE).
     -o $OutDir
 if ($LASTEXITCODE -ne 0) { throw "Launcher publish failed (exit $LASTEXITCODE)" }
 
-$BuiltExe = Join-Path $OutDir "DevEco2API-Windows.exe"
+$BuiltExe = Join-Path $OutDir "DevEco2API-WinUI3-OneClick.exe"
 if (-not (Test-Path $BuiltExe)) { throw "Launcher EXE missing after publish: $BuiltExe" }
-$FinalExe = Join-Path $RootDir "dist\DevEco2API-Windows.exe"
+$FinalExe = Join-Path $RootDir "dist\DevEco2API-WinUI3-OneClick.exe"
 Copy-Item -Force $BuiltExe $FinalExe
 $Hash = (Get-FileHash $FinalExe -Algorithm SHA256).Hash.ToLower()
 $SizeMB = [Math]::Round((Get-Item $FinalExe).Length / 1MB, 1)

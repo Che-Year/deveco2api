@@ -68,10 +68,10 @@ jobs:
       - name: Upload WinUI 3 artifact
         uses: actions/upload-artifact@v4
         with:
-          name: DevEco2API-Windows
+          name: DevEco2API-WinUI3-Windows
           path: |
             dist/DevEco2API-WinUI3-Windows-x64.zip
-            dist/DevEco2API-Windows.exe
+            dist/DevEco2API-WinUI3-OneClick.exe
 
       - name: Attach WinUI 3 ZIP to Release
         if: startsWith(github.ref, 'refs/tags/v')
@@ -79,4 +79,4 @@ jobs:
         with:
           files: |
             dist/DevEco2API-WinUI3-Windows-x64.zip
-            dist/DevEco2API-Windows.exe
+            dist/DevEco2API-WinUI3-OneClick.exe

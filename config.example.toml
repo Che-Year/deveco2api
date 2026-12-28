@@ -16,14 +16,14 @@ app_id = "1008"
 # 本地浏览器回调监听端口（需与登录 URL 中的 port 一致）
 callback_port = 10101
 # 默认使用模型，可通过 /v1/models 查看可用模型（实测 1M 上下文 + 128K 输出）
-model = "DeepSeek-V4.1-Flash-1017"
+model = "DeepSeek-V4.1-Flash-1214"
 client = "cli"
 project = "global"
 user_agent = "deveco/0.2.0"
 # token 保活刷新间隔（小时），0 = 关闭；到期会自动用 jwtToken 换取新 access_token
 keepalive_hours = 6
 # 流式响应对这些模型剥离思维链（上游会把它们的 think 内容裸写进正文）；非流式自动检测
-thinking_models = ["DeepSeek-V4.1-Flash-1017", "GLM-5.3"]
+thinking_models = ["DeepSeek-V4.1-Flash-1214", "GLM-5.3"]
 # 图片模态总开关：true 时绕过 vision_models 白名单，所有模型均原样透传图片给上游
 pass_through_images = false
 # 收图的模型白名单：pass_through_images = false 时仅命中此列表的模型保留图片

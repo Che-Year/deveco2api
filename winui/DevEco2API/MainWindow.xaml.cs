@@ -401,7 +401,7 @@ public sealed partial class MainWindow : Window
             return;
         }
 
-        var model = string.IsNullOrWhiteSpace(ModelBox.Text) ? "DeepSeek-V4.1-Flash-1017" : ModelBox.Text.Trim();
+        var model = string.IsNullOrWhiteSpace(ModelBox.Text) ? ConfigDefaults.DefaultModel : ModelBox.Text.Trim();
         var edits = new UiEditableSettings(
             port,
             ApiKeyBox.Text.Trim(),
@@ -420,6 +420,8 @@ public sealed partial class MainWindow : Window
             if (wasActive) await _backend.StopAsync();
 
             var saved = _store.SaveUiSettings(edits);
+            // 旧默认模型（如 1017）保存时会迁移为新默认，同步回输入框显示
+            ModelBox.Text = saved.Deveco.Model;
             _store.Prefs.AutoStart = AutoStartCheck.IsChecked == true;
             _store.Prefs.ProtocolMode = ProtocolCombo.SelectedItem is ComboBoxItem { Tag: string tag } && tag == "openai"
                 ? "openai"
@@ -658,6 +660,15 @@ public sealed partial class MainWindow : Window
         ApplyProtocolTexts();
     }
 
+    private async Task SelectModelAsync(string modelId)
+    {
+        if (_store.IsReadOnly || _saving) return;
+        var id = modelId?.Trim() ?? "";
+        if (id.Length == 0) return;
+        ModelBox.Text = id;
+        await SaveSettingsAndRestartAsync();
+    }
+
     private async void RefreshModelsButton_Click(object sender, RoutedEventArgs e)
     {
         if (!_backend.IsRunning)
@@ -678,7 +689,12 @@ public sealed partial class MainWindow : Window
             foreach (var id in ids)
             {
                 var item = new MenuFlyoutItem { Text = id };
-                item.Click += (_, _) => ModelBox.Text = id;
+                // 选定即持久化并重启服务生效：以前只改 ModelBox.Text，不点“保存并重启服务”
+                // 重启程序后又回到旧模型；运行中的后端也可能用旧 config 快照把 model 写回旧值
+                item.Click += async (_, _) =>
+                {
+                    await SelectModelAsync(id);
+                };
                 flyout?.Items.Add(item);
             }
             _hasUpstreamModels = true;
@@ -695,9 +711,13 @@ public sealed partial class MainWindow : Window
         if (_hasUpstreamModels || sender is not MenuFlyout flyout) return;
         flyout.Items.Clear();
         var current = ModelBox.Text.Trim();
-        if (current.Length == 0) return;
+        if (current.Length == 0)
+        {
+            flyout.Items.Add(new MenuFlyoutItem { Text = "请先输入模型或刷新列表", IsEnabled = false });
+            return;
+        }
         var item = new MenuFlyoutItem { Text = current };
-        item.Click += (_, _) => ModelBox.Text = current;
+        item.Click += async (_, _) => await SelectModelAsync(current);
         flyout.Items.Add(item);
     }
 
