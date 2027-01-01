@@ -5,12 +5,7 @@ set -euo pipefail
 #
 # 输出 dist/DevEco2API.app（universal2：x86_64 + arm64）与 dist/DevEco2API-macOS.dmg。
 # - SwiftUI 前端：同一份源码分别以 x86_64、arm64 编译后 lipo 合成 universal2。
-# - 后端 Python：普通构建沿用本机 .venv（x86_64 / arm64 宿主机原生解释器）；
-#   当需要 arm64 运行时（在 Intel 上构建、或 CI macos-latest 需要可独立运行的 arm64.app）时，
-#   额外把 python-build-standalone 的 arm64 Python 3.13 运行时与 arm64 依赖打进
-#   Contents/Resources/python-arm64/，不依赖用户机器上的 Python。
-#   开关：DE2A_BUILD_ARM64=0 可禁用 arm64 运行时（只出 x86_64）；=1 强制。
-#
+# - 两种架构内置独立的 Python 3.13 和锁定依赖。DE2A_BUILD_ARM64=0 仅打包 Intel 运行时。
 # 环境变量（arm64 运行时）：
 #   DE2A_ARM64_PYTHON_URL   默认使用下面 pin 的 python-build-standalone 3.13.18 资产
 #   DE2A_ARM64_PYTHON_SHA256 对应 tarball 的 sha256（默认 pin 值）
@@ -26,7 +21,7 @@ CONTENTS_DIR="$APP_BUNDLE/Contents"
 MACOS_DIR="$CONTENTS_DIR/MacOS"
 RESOURCES_DIR="$CONTENTS_DIR/Resources"
 BACKEND_DIR="$RESOURCES_DIR/backend"
-PY_ARM64_DIR="$RESOURCES_DIR/python-arm64"
+INTEL_CACHE="$ROOT_DIR/.cache/macos-intel-python"
 DMG_PATH="$DIST_DIR/${APP_NAME}-macOS.dmg"
 DMG_STAGING="$DIST_DIR/dmg_staging"
 PY_CACHE_DIR="${DE2A_PY_CACHE_DIR:-$ROOT_DIR/.cache/macos-arm64-python}"
@@ -57,10 +52,9 @@ echo "==> 1/7 准备输出目录: ${APP_BUNDLE}（host=${ARCH}, arm64 运行时=
 rm -rf "$APP_BUNDLE" "$DMG_PATH" "$DMG_STAGING"
 mkdir -p "$MACOS_DIR" "$RESOURCES_DIR/backend"
 
-echo "==> 2/7 同步本机 Python 依赖 (.venv，x86_64 后端以此解释器运行)"
-if [ ! -x "$ROOT_DIR/.venv/bin/python" ]; then
-    (cd "$ROOT_DIR" && uv sync)
-fi
+echo "==> 2/7 准备 Intel Python"
+INTEL_KEY="cpython-3.13.18-macos-x86_64-none"
+"$UV_BIN" python install --no-bin --install-dir "$INTEL_CACHE" "$INTEL_KEY"
 
 echo "==> 3/7 编译原生 SwiftUI 应用（x86_64 + arm64 → universal2）"
 X86_BIN_DIR="$DIST_DIR/macos-build/x86_64"
@@ -124,68 +118,47 @@ if [ "$BUILD_ARM64" = "1" ]; then
         rmdir "$PY_EXTRACT_DIR.part"
     fi
 
-    # arm64 依赖：按 uv.lock 的记录版本、按 macos_aarch64 + CPython 3.13 目标安装（不需要执行 arm64 Python）。
-    ARM64_REQ="$PY_CACHE_DIR/requirements-arm64.txt"
-    if [ -n "${DE2A_REQUIREMENTS:-}" ]; then
-        cp "$DE2A_REQUIREMENTS" "$ARM64_REQ"
-    else
-        "$UV_BIN" export --project "$ROOT_DIR" --frozen --no-hashes --no-dev -o "$ARM64_REQ" >/dev/null
-    fi
-    ARM64_SITE_STAGE="$PY_CACHE_DIR/site-packages-arm64"
-    rm -rf "$ARM64_SITE_STAGE"
-    mkdir -p "$ARM64_SITE_STAGE"
-    "$UV_BIN" pip install \
-        --python-platform aarch64-apple-darwin \
-        --python-version 3.13 \
-        --target "$ARM64_SITE_STAGE" \
-        --no-deps \
-        --only-binary=:all: \
-        -r "$ARM64_REQ" >/dev/null
-    # 逐项确认所有编译扩展都是 arm64（防止误装 x86_64-only wheel 导致 arm64 上崩溃）
-    while IFS= read -r -d '' so; do
-        ARCHS_OUT="$(lipo -archs "$so" 2>/dev/null || true)"
-        case "$ARCHS_OUT" in
-            *arm64*) ;;
-            *) echo "arm64 依赖中出现非 arm64 二进制: $so ($ARCHS_OUT)" >&2; exit 1;;
-        esac
-    done < <(find "$ARM64_SITE_STAGE" -type f -name '*.so' -print0)
-
-    # 精简：去掉自带 pip / site-packages 示例（运行时只需要标准库 + 上面安装的依赖）
-    rm -rf "$PY_ARM64_DIR"
-    mkdir -p "$PY_ARM64_DIR"
-    cp -R "$PY_EXTRACT_DIR/." "$PY_ARM64_DIR/"
-    rm -rf "$PY_ARM64_DIR/lib/python3.13/site-packages"
-    mkdir -p "$PY_ARM64_DIR/lib/python3.13/site-packages"
-    cp -R "$ARM64_SITE_STAGE/." "$PY_ARM64_DIR/lib/python3.13/site-packages/"
-    rm -rf "$PY_ARM64_DIR/lib/python3.13/site-packages/__pycache__"
-    # 去掉未使用的 Tk 交互脚本（tkinter 自身模块保留，避免误删依赖）
-    rm -rf "$PY_ARM64_DIR/lib/python3.13/idlelib" "$PY_ARM64_DIR/lib/python3.13/turtledemo" "$PY_ARM64_DIR/lib/python3.13/turtle.py"
-    rm -rf "$PY_ARM64_DIR/include" "$PY_ARM64_DIR/share/man" "$PY_ARM64_DIR/bin/pip"* "$PY_ARM64_DIR/bin/idle"* "$PY_ARM64_DIR/bin/pydoc"* "$PY_ARM64_DIR/bin/2to3"* "$PY_ARM64_DIR/bin/python3-config" "$PY_ARM64_DIR/bin/python3.13-config" 2>/dev/null || true
-    find "$PY_ARM64_DIR" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
-    # 校验：所有 Mach-O 都是 arm64；主干 python3.13 可执行
-    PY_ARM64_BIN="$PY_ARM64_DIR/bin/python3.13"
-    [ -x "$PY_ARM64_BIN" ] || { echo "arm64 Python 缺失: $PY_ARM64_BIN" >&2; exit 1; }
-    while IFS= read -r -d '' f; do
-        ARCHS_OUT="$(lipo -archs "$f" 2>/dev/null || true)"
-        case "$ARCHS_OUT" in
-            *arm64*) ;;
-            *) echo "python-arm64 中出现非 arm64 Mach-O: $f ($ARCHS_OUT)" >&2; exit 1;;
-        esac
-    done < <(find "$PY_ARM64_DIR" -type f \( -name '*.so' -o -name '*.dylib' -o -name 'python3.13' \) -perm -111 -print0; find "$PY_ARM64_DIR" -type f -name '*.so' -print0; find "$PY_ARM64_DIR" -type f -name '*.dylib' -print0)
-    echo "   arm64 Python 运行时已内置: $PY_ARM64_DIR ($(du -sh "$PY_ARM64_DIR" | awk '{print $1}'))"
-else
-    echo "==> 5/7 跳过 arm64 运行时打包（DE2A_BUILD_ARM64=0）"
 fi
 
-# 记录本机 uv .venv python 路径（x86_64 构建的默认解释器；arm64 运行时由 python-arm64/ 提供，不依赖它）
-printf "%s\n" "$ROOT_DIR/.venv/bin/python" > "$RESOURCES_DIR/python_path.txt"
+requirements="$DIST_DIR/macos-build/requirements.txt"
+if [ -n "${DE2A_REQUIREMENTS:-}" ]; then
+    cp "$DE2A_REQUIREMENTS" "$requirements"
+else
+    "$UV_BIN" export --project "$ROOT_DIR" --frozen --no-hashes --no-dev -o "$requirements" >/dev/null
+fi
 
-echo "==> 6/7 Ad-hoc 签名"
+bundle_python() {
+    local arch="$1" platform="$2" source_dir="$3"
+    local runtime="$RESOURCES_DIR/python-$arch"
+    local python="$runtime/bin/python3.13"
+    local binary
+    # 精简：去掉自带 pip / site-packages 示例（运行时只需要标准库 + 上面安装的依赖）
+    rm -rf "$runtime"
+    mkdir -p "$runtime"
+    cp -R "$source_dir/." "$runtime/"
+    rm -rf "$runtime/lib/python3.13/site-packages"
+    # 去掉未使用的 Tk 交互脚本（tkinter 自身模块保留，避免误删依赖）
+    rm -rf "$runtime/lib/python3.13/idlelib" "$runtime/lib/python3.13/turtledemo" "$runtime/lib/python3.13/turtle.py"
+    rm -rf "$runtime/include" "$runtime/share/man" "$runtime/bin/pip"* "$runtime/bin/idle"* "$runtime/bin/pydoc"* "$runtime/bin/2to3"* "$runtime/bin/python3-config" "$runtime/bin/python3.13-config" 2>/dev/null || true
+    find "$runtime" -name '__pycache__' -type d -exec rm -rf {} + 2>/dev/null || true
+    "$UV_BIN" pip install --python-platform "$platform-apple-darwin" \
+        --python-version 3.13 --target "$runtime/lib/python3.13/site-packages" \
+        --no-deps --only-binary=:all: -r "$requirements" >/dev/null
+    [ -x "$python" ] || { echo "Python 缺失: $python" >&2; exit 1; }
+    while IFS= read -r -d '' binary; do
+        lipo "$binary" -verify_arch "$arch"
+        codesign --force --sign - "$binary" >/dev/null 2>&1
+    done < <(find "$runtime" -type f \( -name '*.so' -o -name '*.dylib' -o -name 'python3.13' \) -print0)
+    if [ "$arch" = "$ARCH" ]; then
+        "$python" -B -s "$BACKEND_DIR/main.py" --help >/dev/null
+    fi
+    echo "   已内置 $arch Python"
+}
+
+echo "==> 6/7 打包并签名运行时"
+bundle_python x86_64 x86_64 "$INTEL_CACHE/$INTEL_KEY"
 if [ "$BUILD_ARM64" = "1" ]; then
-    # 先签进包内运行时（Mach-O + dylib），再整体签 app
-    while IFS= read -r -d '' f; do
-        codesign --force --sign - "$f" >/dev/null 2>&1 || true
-    done < <(find "$PY_ARM64_DIR" -type f \( -name '*.so' -o -name '*.dylib' -o -name 'python3.13' \) -perm -111 -print0)
+    bundle_python arm64 aarch64 "$PY_EXTRACT_DIR"
 fi
 codesign --force --deep --sign - "$APP_BUNDLE" >/dev/null
 
@@ -206,7 +179,4 @@ echo "打包完成:"
 echo "  APP: $APP_BUNDLE"
 echo "  DMG: $DMG_PATH"
 echo "  Mach-O: $(lipo -archs "$MACOS_DIR/$APP_NAME")"
-if [ "$BUILD_ARM64" = "1" ]; then
-    echo "  arm64 Python 运行时: $PY_ARM64_DIR/bin/python3.13 ($(lipo -archs "$PY_ARM64_DIR/bin/python3.13"))"
-fi
 echo "  签名: $(codesign -dv "$APP_BUNDLE" 2>&1 | grep -E '^CodeDirectory|^Format' | head -2 | tr '\n' ' ')"

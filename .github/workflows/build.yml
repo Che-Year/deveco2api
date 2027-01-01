@@ -27,20 +27,23 @@ jobs:
           chmod +x scripts/build_mac_app.sh
           ./scripts/build_mac_app.sh
 
-      - name: Verify universal2 + arm64 runtime
+      - name: Verify universal2 and both Python runtimes
         run: |
           set -euo pipefail
           FRONT=dist/DevEco2API.app/Contents/MacOS/DevEco2API
           echo "front: $(lipo -archs "$FRONT")"
           lipo -archs "$FRONT" | grep -qw x86_64
           lipo -archs "$FRONT" | grep -qw arm64
+          INTEL=dist/DevEco2API.app/Contents/Resources/python-x86_64/bin/python3.13
+          test -x "$INTEL"
+          lipo "$INTEL" -verify_arch x86_64
           PY=dist/DevEco2API.app/Contents/Resources/python-arm64/bin/python3.13
           echo "python: $(lipo -archs "$PY")"
           lipo -archs "$PY" | grep -qw arm64
           codesign --verify --deep --strict dist/DevEco2API.app
           # 在 arm64 CI runner 上直接跑一遍内置运行时，确认它自带依赖可用
           if [ "$(uname -m)" = "arm64" ]; then
-            "$PY" -c "import fastapi, uvicorn, httpx, requests, tomli_w, colorlog, yaml, uvloop; print('arm64 python runtime OK')"
+            "$PY" -B -s -c "import fastapi, uvicorn, httpx, requests, tomli_w, colorlog, yaml, uvloop; print('arm64 python runtime OK')"
           fi
 
       - name: Upload macOS DMG artifact

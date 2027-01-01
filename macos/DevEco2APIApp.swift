@@ -126,6 +126,7 @@ final class ProxyController: ObservableObject {
     @Published var isRunning = false
     @Published var isStarting = false
     @Published var isLoggingIn = false
+    @Published var loginError: String?
     @Published var loggedIn = false
     @Published var userName = ""
     @Published var requestCount = 0
@@ -171,47 +172,17 @@ final class ProxyController: ObservableObject {
             self.backendDir = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
         }
 
-        // 解析 Python 解释器路径：打包的 universal2 App 自带 arm64 运行时
-        // （Contents/Resources/python-arm64/bin/python3.13），在 Apple Silicon 上优先用它；
-        // x86_64 仍沿用原来的顺序：记录的 repo venv → bundle 内 venv → 系统 python3。
-        let bundledArm64Python = resources?.appendingPathComponent("python-arm64/bin/python3.13")
-        let bundledArm64Available: Bool = {
-            guard let bundledArm64Python else { return false }
-            return fm.isExecutableFile(atPath: bundledArm64Python.path)
-        }()
-        var chosenPython = URL(fileURLWithPath: "/usr/bin/python3")
-        let recordedPythonURL: URL? = {
-            guard let pathURL = resources?.appendingPathComponent("python_path.txt"),
-                  let content = try? String(contentsOf: pathURL, encoding: .utf8) else {
-                return nil
-            }
-            let trimmed = content.trimmingCharacters(in: .whitespacesAndNewlines)
-            return trimmed.isEmpty ? nil : URL(fileURLWithPath: trimmed)
-        }()
+        // 发行包使用本机架构的内置环境，开发模式使用项目虚拟环境。
         #if arch(arm64)
-        // Apple Silicon 原生切片：x86_64 的 .venv / python_path.txt（在 Intel 上构建时写入）
-        // 在无 Rosetta 的 arm64 机器上无法运行，且依赖可能缺 arm64 版本，故 bundle 内运行时最优先。
-        let prefersBundledArm64 = true
+        let runtime = "python-arm64"
         #else
-        let prefersBundledArm64 = false
+        let runtime = "python-x86_64"
         #endif
-        var candidates: [URL?] = []
-        if prefersBundledArm64 && bundledArm64Available {
-            candidates.append(bundledArm64Python)
+        if let resources, backendDir == bundledBackend {
+            self.pythonURL = resources.appendingPathComponent("\(runtime)/bin/python3.13")
+        } else {
+            self.pythonURL = backendDir.appendingPathComponent(".venv/bin/python")
         }
-        candidates.append(contentsOf: [
-            recordedPythonURL,
-            backendDir.appendingPathComponent(".venv/bin/python"),
-            URL(fileURLWithPath: "/opt/anaconda3/bin/python3"),
-            URL(fileURLWithPath: "/usr/local/bin/python3"),
-        ])
-        for case let candidate? in candidates {
-            if fm.isExecutableFile(atPath: candidate.path) {
-                chosenPython = candidate
-                break
-            }
-        }
-        self.pythonURL = chosenPython
 
         loadSettingsFromConfig()
 
@@ -226,9 +197,6 @@ final class ProxyController: ObservableObject {
         appendLog("工作配置: \(configURL.path)")
         appendLog("后端目录: \(backendDir.path)")
         appendLog("Python: \(pythonURL.path)")
-        if let arm64P = bundledArm64Python, bundledArm64Available {
-            appendLog("内置 arm64 Python: \(arm64P.path)")
-        }
 
         if settings.autoStart {
             startServer()
@@ -344,7 +312,7 @@ final class ProxyController: ObservableObject {
     private func runPythonHelper(script: String, args: [String]) -> String? {
         let proc = Process()
         proc.executableURL = pythonURL
-        proc.arguments = ["-c", script] + args
+        proc.arguments = ["-B", "-s", "-c", script] + args
         let outPipe = Pipe()
         let errPipe = Pipe()
         proc.standardOutput = outPipe
@@ -387,7 +355,7 @@ final class ProxyController: ObservableObject {
         proc.executableURL = pythonURL
         proc.currentDirectoryURL = backendDir
         proc.arguments = [
-            "-u",
+            "-B", "-s", "-u",
             backendDir.appendingPathComponent("main.py").path,
             "--config", configURL.path,
             "--lazy-auth",
@@ -505,6 +473,7 @@ final class ProxyController: ObservableObject {
     func startHuaweiLogin() {
         if isLoggingIn { return }
         saveSettingsToConfig()
+        loginError = nil
         isLoggingIn = true
         appendLog("正在启动华为账号 OAuth 登录，请在弹出的浏览器中完成授权...")
 
@@ -512,10 +481,10 @@ final class ProxyController: ObservableObject {
         proc.executableURL = pythonURL
         proc.currentDirectoryURL = backendDir
         proc.arguments = [
-            "-u",
+            "-B", "-s", "-u",
             backendDir.appendingPathComponent("main.py").path,
             "--config", configURL.path,
-            "--login",
+            "--force-login",
         ]
         var env = ProcessInfo.processInfo.environment
         env["PYTHONUNBUFFERED"] = "1"
@@ -545,6 +514,7 @@ final class ProxyController: ObservableObject {
                         self.restartServer()
                     }
                 } else {
+                    self.loginError = "登录未完成，请查看运行日志。"
                     self.appendLog("华为账号登录未完成 (code=\(p.terminationStatus))")
                 }
             }
@@ -555,6 +525,7 @@ final class ProxyController: ObservableObject {
             self.loginProcess = proc
         } catch {
             isLoggingIn = false
+            loginError = error.localizedDescription
             appendLog("启动登录流程失败: \(error.localizedDescription)")
         }
     }
@@ -1092,6 +1063,14 @@ struct ContentView: View {
                         }
                         .buttonStyle(.borderedProminent)
                         .disabled(controller.isLoggingIn)
+                        .alert("华为账号登录失败", isPresented: Binding(
+                            get: { controller.loginError != nil },
+                            set: { if !$0 { controller.loginError = nil } }
+                        )) {
+                            Button("查看运行日志") { showLogs = true }
+                        } message: {
+                            Text(controller.loginError ?? "")
+                        }
                     }
                     .padding(6)
                 } label: {
