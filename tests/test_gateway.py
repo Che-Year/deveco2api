@@ -99,6 +99,51 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
                 self.assertNotIn("message_stop", response.text)
                 self.assertNotIn("[DONE]", response.text)
 
+    async def test_nonstream_preserves_native_and_tagged_reasoning(self):
+        message = {"reasoning_content": "first ", "content": "<think>second</think>answer"}
+        self.body = json.dumps({"choices": [{"message": message, "finish_reason": "stop"}]}).encode()
+        response = await self.client.post("/v1/chat/completions", json=dict(BODY, stream=False))
+        result = response.json()["choices"][0]["message"]
+        self.assertEqual(result["reasoning_content"], "first second")
+        self.assertEqual(result["content"], "answer")
+
+    async def test_dsh_thinking_switch(self):
+        self.body = frame({"content": "ok"}, "stop")
+        for params, expected, effort in [
+            ({}, None, None),
+            ({"reasoning_effort": "medium"}, "enabled", None),
+            ({"reasoning_effort": "high"}, "enabled", "high"),
+            ({"reasoning_effort": "none"}, "disabled", None),
+            ({"thinking": {"type": "disabled"}, "reasoning_effort": "high"}, "disabled", None),
+            ({"model": "GLM-5.1", "reasoning_effort": "high"}, None, None),
+        ]:
+            with self.subTest(params=params):
+                response = await self.client.post("/v1/chat/completions", json=BODY | params)
+                self.assertEqual(response.status_code, 200)
+                self.assertEqual(self.calls[-1].get("thinking"), {"type": expected} if expected else None)
+                self.assertEqual(self.calls[-1].get("reasoning_effort"), effort)
+
+    async def test_dsh_thinking_and_tool_round_trip(self):
+        route = "/v1/chat/completions"
+        call = {"id": "c1", "type": "function", "function": {"name": "lookup", "arguments": "{}"}}
+        self.body = (frame({"reasoning_content": "plan"})
+                     + frame({"tool_calls": [dict(call, index=0)]}, "tool_calls"))
+        request = dict(BODY, thinking={"type": "enabled"})
+        response = await self.client.post(route, json=request)
+        deltas = [event["choices"][0]["delta"] for event in events(response)]
+        self.assertEqual(deltas[0]["reasoning_content"], "plan")
+        self.assertEqual(deltas[1]["tool_calls"][0]["id"], "c1")
+        request["messages"] = BODY["messages"] + [
+            {"role": "assistant", "content": None, "reasoning_content": "plan", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "c1", "content": "blue"},
+        ]
+        self.body = frame({"content": "check"}) + frame({"content": "</thi"}) + frame({"content": "nk>blue"}, "stop")
+        response = await self.client.post(route, json=request)
+        self.assertEqual(self.calls[-1]["messages"][1]["reasoning_content"], "plan")
+        delta = events(response)[-1]["choices"][0]["delta"]
+        self.assertEqual(delta["reasoning_content"], "check")
+        self.assertEqual(delta["content"], "blue")
+
     async def test_multiline_thinking_and_usage(self):
         self.body = (b": ping\n\ndata:\n\ndata:{\ndata:\"choices\":[{\"delta\":{\"content\":\"<thi\"}}]}\n\n"
                      + frame({"content": "nk>thought</thi"}) + frame({"content": "nk>answer"}, "stop")

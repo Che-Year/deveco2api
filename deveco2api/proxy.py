@@ -179,7 +179,9 @@ def _validate_and_select_tool(body: Any, *, anthropic: bool) -> None:
     raise ValueError("tool_choice 指定的工具未在 tools 中声明")
 
 
-def _normalize_messages(messages: list[dict[str, Any]], keep_vision: bool = False) -> list[dict[str, Any]]:
+def _normalize_messages(
+    messages: list[dict[str, Any]], keep_vision: bool = False, *, replay_reasoning: bool = False
+) -> list[dict[str, Any]]:
     """保留原始 messages；keep_vision=True 时多模态 content 数组原样透传。
 
     实测：只有 Qwen3_VL_235B_A22B_Instruct 收图（OpenAI 的 image_url + data URL 形状），
@@ -205,6 +207,8 @@ def _normalize_messages(messages: list[dict[str, Any]], keep_vision: bool = Fals
         for key in ("name", "tool_calls", "tool_call_id", "function_call"):
             if key in m:
                 item[key] = m[key]
+        if replay_reasoning and role == "assistant" and m.get("tool_calls") and isinstance(m.get("reasoning_content"), str):
+            item["reasoning_content"] = m["reasoning_content"]
         normalized.append(item)
     return normalized
 
@@ -220,8 +224,10 @@ def _strip_thinking_nonstream(payload: dict[str, Any]) -> dict[str, Any]:
         if isinstance(content, str) and THINK_END in content:
             think, _, answer = content.partition(THINK_END)
             message["content"] = answer.lstrip()
+            think = think.lstrip().removeprefix("<think>")
             if think.strip():
-                message["reasoning_content"] = think
+                existing = message.get("reasoning_content") or ""
+                message["reasoning_content"] = existing + think
     return payload
 
 
@@ -271,7 +277,8 @@ def _extract_http_error(resp: httpx.Response) -> dict[str, Any]:
 def _build_deveco_body(config: Config, request_body: dict[str, Any]) -> dict[str, Any]:
     model = request_body.get("model", config.deveco.model)
     keep_vision = bool(config.deveco.pass_through_images) or (model in (config.deveco.vision_models or []))
-    messages = _normalize_messages(request_body.get("messages", []), keep_vision)
+    is_deepseek = model.lower().startswith("deepseek")
+    messages = _normalize_messages(request_body.get("messages", []), keep_vision, replay_reasoning=is_deepseek)
     stream = request_body.get("stream", False)
     max_tokens = request_body.get("max_tokens", 32000)
 
@@ -283,6 +290,21 @@ def _build_deveco_body(config: Config, request_body: dict[str, Any]) -> dict[str
     }
     if stream:
         body["stream_options"] = {"include_usage": True}
+
+    if is_deepseek:
+        # DSH 自定义 OpenAI 路由可能只发 effort，DevEco 需要显式开关。
+        thinking = request_body.get("thinking")
+        mode = thinking.get("type") if isinstance(thinking, dict) else None
+        effort = request_body.get("reasoning_effort")
+        if mode is None:
+            if effort in ("off", "none"):
+                mode = "disabled"
+            elif effort in ("minimal", "low", "medium", "high", "xhigh", "max"):
+                mode = "enabled"
+        if mode in ("enabled", "disabled"):
+            body["thinking"] = {"type": mode}
+            if mode == "enabled" and effort in ("high", "max"):
+                body["reasoning_effort"] = effort
 
     # 透传工具调用相关参数
     if "tools" in request_body:
@@ -544,8 +566,11 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
                 # 先检查第一个有效帧，确保 4016、限流等仍能转成 HTTP 错误。
                 chunks = read_chunks(response)
                 first = await anext(chunks)
-                # DeepSeek 默认直接返回正文。GLM 等旧模型可能只给出结束标签。
-                bare = body["model"] in (config.deveco.thinking_models or []) and not body["model"].lower().startswith("deepseek")
+                # 显式思考请求也可能只带结束标签，普通 DeepSeek 回复仍立即下发。
+                bare = body.get("thinking", {}).get("type") == "enabled" or (
+                    body["model"] in (config.deveco.thinking_models or [])
+                    and not body["model"].lower().startswith("deepseek")
+                )
                 normalized = normalize_chunks(first, chunks, bare)
                 result = _ChatStream(response, _stream_events(normalized, model, est_in, first.get("usage"), sample))
                 streaming = True

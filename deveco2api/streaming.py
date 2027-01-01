@@ -90,6 +90,8 @@ async def normalize_chunks(first: dict, rest: AsyncIterator[dict], bare_thinking
         if choices:
             choice = choices[0]
             delta = choice.setdefault("delta", {})
+            if delta.get("reasoning_content"):
+                bare_thinking = False
             text = delta.get("content") or ""
             if mode != "text" and (text or choice.get("finish_reason") or delta.get("tool_calls")):
                 pending += text

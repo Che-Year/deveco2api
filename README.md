@@ -55,6 +55,25 @@
 
 > **关于 400k / 1M 上下文显示**：华为 DevEco 上游 `DeepSeek-V4.1-Flash-1214` 实际返回 `context_window = 1048576`（1M）、`output = 131072`（128K）。若客户端（如 betterclaudecodecli / Claude Code）进度条仍显示 `400k`，通常是客户端前端按模型名写死的默认值，不会截断代理层请求；可在客户端或 ccswitch 中手动调整上下文上限。
 
+### 在 DeepSeek Harness（DSH）中开启思考
+
+使用 DSH 0.3.0-rc.5 的自定义 `openai-completions` 接口时，在当前配置文件
+`$DSH_HOME/profiles/desktop/cordis.patch.yml` 里找到已有的 DeepSeek 模型。
+将以下两项加在该模型的 `id` 同级，保留已有的输入、上下文等配置。如果已有 `compat`，合并其中的字段。
+
+```yaml
+reasoningEfforts:
+  "off": null
+  high: high
+compat:
+  thinkingFormat: deepseek
+  maxTokensField: max_tokens
+```
+
+重启 DSH，选择该模型的 `high` 档，发送新消息。需要查看折叠的过程时切换至详细视图。
+代理将显式开启思考的请求转给 DevEco，并以 `reasoning_content` 返回上游提供的思考内容。
+选择 `off` 可关闭思考。开启思考会消耗额外的输出 token，请预留足够的输出额度。
+
 ### 在 DeepSeek Harness（DSH）中使用图片
 
 在 Win11 的 DeepSeek Harness 中，如果 DevEco2API 已开启「图片模态透传」却仍提示 **“当前模型不支持图片，请切换支持图片的模型”**，原因不在代理层转发，而在 DSH 的模型能力预检：
