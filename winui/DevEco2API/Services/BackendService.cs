@@ -3,7 +3,7 @@ using System.Text.Json;
 
 namespace DevEco2API.Services;
 
-public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount, QuotaInfo? Quota, UsageTotals? Usage = null);
+public sealed record BackendStatus(bool LoggedIn, string UserName, int RequestCount, QuotaInfo? Quota, UsageTotals? Usage = null, double? EstimatedHitPercent = null);
 
 /// <summary>本次运行内的 token 用量累计（后端从上游 usage 累加，不是估算），字段同 /api/status 的 usage。</summary>
 public sealed record UsageTotals(
@@ -24,7 +24,7 @@ public sealed record QuotaPeriod(
     long Remaining,
     double PercentLeft);
 
-public sealed record QuotaInfo(string Primary, QuotaPeriod Period);
+public sealed record QuotaInfo(string Primary, QuotaPeriod Period, string? StaleAt = null);
 
 /// <summary>
 /// Supervises the bundled headless Python backend (PyInstaller onedir build of main.py):
@@ -277,7 +277,9 @@ public sealed class BackendService : IDisposable
                 : "";
             var count = 0;
             if (root.TryGetProperty("request_count", out var c) && c.TryGetInt32(out var parsed)) count = parsed;
-            return new BackendStatus(loggedIn, userName, count, ParseQuota(root), ParseUsage(root));
+            double? estimate = root.TryGetProperty("estimated_hit_percent", out var hit)
+                && hit.ValueKind == JsonValueKind.Number ? hit.GetDouble() : null;
+            return new BackendStatus(loggedIn, userName, count, ParseQuota(root), ParseUsage(root), estimate);
         }
         catch
         {
@@ -326,7 +328,9 @@ public sealed class BackendService : IDisposable
         if (block.TryGetProperty("percent_left", out var p) && p.ValueKind == JsonValueKind.Number && p.TryGetDouble(out var pv))
             percent = pv;
 
-        return new QuotaInfo(primary, new QuotaPeriod(hours, reset, Num("total"), Num("used"), Num("remaining"), percent));
+        var staleAt = quota.TryGetProperty("stale", out var stale) && stale.ValueKind == JsonValueKind.True
+            && quota.TryGetProperty("updated_at", out var updated) ? updated.GetString() : null;
+        return new QuotaInfo(primary, new QuotaPeriod(hours, reset, Num("total"), Num("used"), Num("remaining"), percent), staleAt);
     }
 
     private static UsageTotals? ParseUsage(JsonElement root)

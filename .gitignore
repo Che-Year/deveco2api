@@ -10,6 +10,7 @@ wheels/
 # Virtual environments
 .venv
 config.toml
+config.toml.lock
 .login-relay/
 
 # .NET / WinUI build output

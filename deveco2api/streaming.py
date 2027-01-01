@@ -1,0 +1,137 @@
+"""两种下游协议共用的 DevEco SSE 解码和结束检查。"""
+from __future__ import annotations
+
+import json
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+
+
+class UpstreamError(Exception):
+    def __init__(self, message: str, code: int = 502, *, error: dict | None = None):
+        super().__init__(message)
+        self.error = error or {"message": message, "code": code}
+
+
+def check_error(payload: dict) -> None:
+    code = str(payload.get("errorCode") or 0)
+    if code == "4016":
+        raise UpstreamError("华为登录已失效", 401)
+    if code not in ("0", "200"):
+        raise UpstreamError(str(payload.get("errorMsg") or f"上游错误 {code}"))
+    error = payload.get("error")
+    if isinstance(error, dict):
+        raise UpstreamError(str(error.get("message") or "上游返回错误"), error=error)
+    if error:
+        raise UpstreamError(str(error))
+
+
+async def _frames(response: httpx.Response) -> AsyncIterator[str]:
+    """按 SSE 空行分帧，允许注释、空心跳、无空格和多行 data。"""
+    lines = []
+    async for line in response.aiter_lines():
+        if line.startswith("data:"):
+            lines.append(line[5:].removeprefix(" "))
+        elif line.startswith("{") and not lines:
+            # 某些网关在 event-stream 下直接写一行 JSON 错误。
+            yield line
+        elif not line and lines:
+            raw = "\n".join(lines).strip()
+            lines.clear()
+            if raw:
+                yield raw
+    if lines:
+        raw = "\n".join(lines).strip()
+        if raw:
+            yield raw
+
+
+async def read_chunks(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    finished = False
+    received = False
+    async for raw in _frames(response):
+        if raw == "[DONE]":
+            break
+        try:
+            chunk = json.loads(raw)
+        except ValueError as exc:
+            raise UpstreamError("上游流式响应包含无效 JSON") from exc
+        if not isinstance(chunk, dict):
+            raise UpstreamError("上游流式响应格式错误")
+        check_error(chunk)
+        choices = chunk.get("choices")
+        if not isinstance(choices, list):
+            raise UpstreamError("上游流式响应缺少 choices")
+        for choice in choices:
+            if not isinstance(choice, dict) or not isinstance(choice.get("delta", {}), dict):
+                raise UpstreamError("上游流式响应格式错误")
+            delta = choice.get("delta", {})
+            if any(delta.get(key) for key in ("content", "reasoning_content", "tool_calls", "function_call")):
+                received = True
+            if choice.get("finish_reason"):
+                if not received and choice["finish_reason"] == "stop":
+                    raise UpstreamError("上游回复为空")
+                finished = True
+        yield chunk
+    if not finished:
+        raise UpstreamError("上游回复中断，缺少 finish_reason" if received else "上游未返回有效回复")
+
+
+async def normalize_chunks(first: dict, rest: AsyncIterator[dict], bare_thinking: bool) -> AsyncIterator[dict]:
+    """只暂存可能的标签。旧模型会省略开标签，对首段做有限探测。"""
+    opening, closing = "<think>", "</think>"
+    mode = "prefix"
+    pending = ""
+    prefix_frames = 0
+    chunk = first
+    while chunk is not None:
+        choices = chunk.get("choices")
+        if choices:
+            choice = choices[0]
+            delta = choice.setdefault("delta", {})
+            text = delta.get("content") or ""
+            if mode != "text" and (text or choice.get("finish_reason") or delta.get("tool_calls")):
+                pending += text
+                flush = bool(choice.get("finish_reason") or delta.get("tool_calls"))
+                if mode == "prefix":
+                    prefix_frames += 1
+                    stripped = pending.lstrip()
+                    if stripped.startswith(opening):
+                        pending = stripped[len(opening):]
+                        mode = "thinking"
+                    elif closing in pending:
+                        mode = "thinking"
+                    elif flush or len(pending) >= 128 or prefix_frames >= 4:
+                        mode = "text"
+                    elif not bare_thinking and not opening.startswith(stripped):
+                        mode = "text"
+                delta["content"] = ""
+                if mode == "thinking":
+                    thought, boundary, tail = pending.partition(closing)
+                    if boundary:
+                        mode = "text"
+                        pending = tail.lstrip()
+                    else:
+                        # 只保留末尾可能跨帧的 </think> 片段。
+                        keep = 0
+                        if not flush:
+                            for size in range(1, len(closing)):
+                                if thought.endswith(closing[:size]):
+                                    keep = size
+                        pending = thought[len(thought) - keep:]
+                        thought = thought[:len(thought) - keep]
+                    if thought:
+                        delta["reasoning_content"] = (delta.get("reasoning_content") or "") + thought
+                if mode == "text":
+                    delta["content"] = pending
+                    pending = ""
+        yield chunk
+        try:
+            chunk = await anext(rest, None)
+        except (UpstreamError, httpx.HTTPError):
+            if pending:
+                # 断流时先交付已收到的片段，再发送错误事件。
+                key = "reasoning_content" if mode == "thinking" else "content"
+                yield {"choices": [{"index": 0, "delta": {key: pending}, "finish_reason": None}]}
+            raise

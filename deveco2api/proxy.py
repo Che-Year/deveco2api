@@ -6,15 +6,19 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import AsyncIterator
 from datetime import datetime
-from typing import Any, AsyncGenerator, Callable, Optional
+from functools import lru_cache
+from typing import Any, Optional
 
 import httpx
 from fastapi import Depends, FastAPI, HTTPException, Request
 from fastapi.responses import JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 
+from . import __version__
 from .anthropic import (
+    _cache_hits,
     _extract_anthropic_usage,
     anthropic_error,
     anthropic_to_openai_request,
@@ -27,6 +31,8 @@ from .auth import refresh_access_token_sync
 from .config import Config, save_auth_to_config
 from .id import chat_id, message_id, session_id
 from .logger import setup_logger
+from .prefix_usage import PrefixMeter, PrefixSample
+from .streaming import UpstreamError, check_error, normalize_chunks, read_chunks
 
 logger = setup_logger("deveco2api.proxy")
 
@@ -34,18 +40,23 @@ logger = setup_logger("deveco2api.proxy")
 bearer_scheme = HTTPBearer(auto_error=False)
 
 
-def _session_chat_id_map() -> dict[str, str]:
-    # 单进程内按 session_id 缓存 Chat-Id
-    if not hasattr(_session_chat_id_map, "cache"):
-        _session_chat_id_map.cache = {}
-    return _session_chat_id_map.cache
+class _ChatStream(StreamingResponse):
+    """客户端取消请求或发送失败时也要释放上游连接。"""
+
+    def __init__(self, upstream: httpx.Response, events: AsyncIterator[str]):
+        super().__init__(events, media_type="text/event-stream")
+        self.upstream = upstream
+
+    async def __call__(self, scope, receive, send):
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            await self.upstream.aclose()
 
 
+@lru_cache(maxsize=1024)
 def _get_chat_id(session_id_value: str) -> str:
-    cache = _session_chat_id_map()
-    if session_id_value not in cache:
-        cache[session_id_value] = chat_id()
-    return cache[session_id_value]
+    return chat_id()
 
 
 def _sticky_session() -> dict[str, Any]:
@@ -114,6 +125,60 @@ def _build_deveco_headers(config: Config, session_id_value: str, user_msg_id: st
     return headers
 
 
+def _validate_and_select_tool(body: Any, *, anthropic: bool) -> None:
+    if not isinstance(body, dict):
+        raise ValueError("请求体必须是 JSON 对象")
+    messages = body.get("messages")
+    if not isinstance(messages, list) or not messages:
+        raise ValueError("messages 必须是非空数组")
+    for msg in messages:
+        if not isinstance(msg, dict) or not isinstance(msg.get("role"), str):
+            raise ValueError("每条消息都需要 role")
+        content = msg.get("content")
+        if content is None and (msg.get("tool_calls") or msg.get("function_call")):
+            continue
+        if not isinstance(content, (str, list)):
+            raise ValueError("content 必须是字符串或内容块数组")
+        if isinstance(content, list):
+            for block in content:
+                if not isinstance(block, dict) or not isinstance(block.get("type"), str):
+                    raise ValueError("内容块需要 type")
+                if block["type"] == "text" and not isinstance(block.get("text"), str):
+                    raise ValueError("text 必须是字符串")
+                if block["type"] == "image_url" and not isinstance(block.get("image_url"), dict):
+                    raise ValueError("image_url 必须是对象")
+    if not isinstance(body.get("stream", False), bool):
+        raise ValueError("stream 必须是布尔值")
+    if "model" in body and (not isinstance(body["model"], str) or not body["model"].strip()):
+        raise ValueError("model 必须是非空字符串")
+    limit = body.get("max_tokens", 1)
+    if isinstance(limit, bool) or not isinstance(limit, int) or limit <= 0:
+        raise ValueError("max_tokens 必须是正整数")
+    tools = body.get("tools", [])
+    if not isinstance(tools, list) or not all(isinstance(t, dict) for t in tools):
+        raise ValueError("tools 必须是对象数组")
+    choice = body.get("tool_choice")
+    if not isinstance(choice, dict):
+        if choice not in (None, "auto", "none", "required"):
+            raise ValueError("tool_choice 不受支持")
+        return
+    if anthropic and choice.get("type") in ("auto", "any", "none"):
+        return
+    if choice.get("type") != ("tool" if anthropic else "function"):
+        raise ValueError("tool_choice 类型无效")
+    # 上游只接受字符串枚举，通过限制候选工具精确保留指定函数。
+    target = choice if anthropic else choice.get("function")
+    name = target.get("name") if isinstance(target, dict) else None
+    if not isinstance(name, str) or not name:
+        raise ValueError("tool_choice 缺少工具名")
+    for tool in tools:
+        function = tool if anthropic else tool.get("function")
+        if isinstance(function, dict) and function.get("name") == name:
+            body["tools"] = [tool]
+            return
+    raise ValueError("tool_choice 指定的工具未在 tools 中声明")
+
+
 def _normalize_messages(messages: list[dict[str, Any]], keep_vision: bool = False) -> list[dict[str, Any]]:
     """保留原始 messages；keep_vision=True 时多模态 content 数组原样透传。
 
@@ -147,14 +212,6 @@ def _normalize_messages(messages: list[dict[str, Any]], keep_vision: bool = Fals
 THINK_END = "</think>"
 
 
-def _sse_chunk(template: dict[str, Any], delta: dict[str, Any]) -> str:
-    """基于上游最近一个 chunk 的信封，合成一帧 OpenAI 格式 SSE。"""
-    chunk = {k: template[k] for k in ("id", "object", "created", "model") if k in template}
-    chunk.setdefault("object", "chat.completion.chunk")
-    chunk["choices"] = [{"index": 0, "delta": delta, "finish_reason": None}]
-    return f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-
-
 def _strip_thinking_nonstream(payload: dict[str, Any]) -> dict[str, Any]:
     """非流式：content 中 </think> 之前是上游未剥离的思维链，拆到 reasoning_content。"""
     for choice in payload.get("choices") or []:
@@ -168,30 +225,20 @@ def _strip_thinking_nonstream(payload: dict[str, Any]) -> dict[str, Any]:
     return payload
 
 
-def _strip_fake_cache(usage: Any) -> None:
-    """剔除上游伪缓存字段 ``prompt_tokens_details.cached_tokens``（恒等于 prompt_tokens - 1）。
-
-    上游给的并非真实缓存命中；若原样透传给 OpenAI 兼容客户端，客户端 SDK 会按它的口径
-    算出「命中 ~99%、未命中 1」，与 Anthropic 路径（已报 0）自相矛盾。就地修改。
-    """
-    if isinstance(usage, dict) and isinstance(usage.get("prompt_tokens_details"), dict):
-        usage["prompt_tokens_details"].pop("cached_tokens", None)
-        if not usage["prompt_tokens_details"]:
+def _normalize_openai_cache(usage: Any, cumulative: dict | None = None) -> None:
+    """两种协议采用相同的命中数，保留其他 token 明细。"""
+    if not isinstance(usage, dict):
+        return
+    hits = _cache_hits(cumulative if cumulative is not None else usage)
+    details = usage.get("prompt_tokens_details")
+    if hits is not None:
+        if not isinstance(details, dict):
+            details = usage["prompt_tokens_details"] = {}
+        details["cached_tokens"] = hits
+    elif isinstance(details, dict):
+        details.pop("cached_tokens", None)
+        if not details:
             del usage["prompt_tokens_details"]
-
-
-def _extract_sse_error(text: str) -> Optional[dict[str, Any]]:
-    """上游偶尔用 HTTP 200 + SSE error 帧报错（如新会话限流）：摘出第一个 error 对象。"""
-    for line in text.splitlines():
-        if not line.startswith("data: "):
-            continue
-        try:
-            obj = json.loads(line[6:])
-        except json.JSONDecodeError:
-            continue
-        if isinstance(obj, dict) and isinstance(obj.get("error"), dict):
-            return obj["error"]
-    return None
 
 
 def _upstream_error_status(err: dict[str, Any]) -> int:
@@ -277,12 +324,13 @@ def _format_reset_time(raw: Any) -> Optional[str]:
 
 
 def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
-    app = FastAPI(title="DevEco2API", version="0.1.0")
+    app = FastAPI(title="DevEco2API", version=__version__)
 
     # 复用异步 httpx 客户端，保持连接池
     client = httpx.AsyncClient(timeout=httpx.Timeout(300.0, connect=10.0))
     # 串行化 token 刷新（保活定时器与请求 401 路径可能并发）
     refresh_lock = asyncio.Lock()
+    prefix_meter = PrefixMeter()
     stats: dict[str, Any] = {"request_count": 0, "last_error": "", "last_model": ""}
     # 本次运行内的 token 用量累计（来自上游 usage，不是估算）。
     # requests：累加了 token 的请求数；unreported_requests：上游没给 usage 的请求
@@ -310,8 +358,14 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             except (TypeError, ValueError):
                 pass
 
+    keeper_task = None
+
     @app.on_event("shutdown")
     async def _close_client():
+        tasks = [task for task in (quota_task, keeper_task) if task is not None]
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
         await client.aclose()
 
     @app.get("/v1/models")
@@ -384,21 +438,26 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
                     models.append(item)
         return {"object": "list", "data": models}
 
-    async def _try_refresh_token() -> bool:
+    async def _try_refresh_token(failed_auth: Optional[str] = None) -> bool:
         """使用 jwt_token 刷新 access_token，成功则更新内存与配置文件。"""
         jwt_token = config.deveco.auth.jwt_token
         if not jwt_token:
             return False
         base_url = config.deveco.base_url.rstrip("/")
         async with refresh_lock:
+            # 等锁期间其他请求可能已经刷新成功。
+            if failed_auth and failed_auth != f"Bearer {config.deveco.auth.access_token}":
+                return True
             try:
                 data = await asyncio.to_thread(refresh_access_token_sync, base_url, jwt_token)
                 user_info = data["userInfo"]
-                config.deveco.auth.access_token = user_info.get("accessToken", "")
+                if not user_info.get("accessToken"):
+                    raise ValueError("刷新结果缺少 accessToken")
+                config.deveco.auth.access_token = user_info["accessToken"]
                 config.deveco.auth.refresh_token = user_info.get("refreshToken", "")
                 config.deveco.auth.user_id = user_info.get("userId", "")
                 config.deveco.auth.user_name = user_info.get("name", "")
-                save_auth_to_config(config, config_path)
+                await asyncio.to_thread(save_auth_to_config, config, config_path)
                 logger.info("access_token 刷新成功")
                 return True
             except Exception as e:
@@ -425,49 +484,131 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
 
     @app.on_event("startup")
     async def _start_token_keeper() -> None:
+        nonlocal keeper_task
         hours = float(config.deveco.keepalive_hours or 0)
         if hours > 0:
-            asyncio.create_task(_token_keeper(hours * 3600))
+            keeper_task = asyncio.create_task(_token_keeper(hours * 3600))
             logger.info("token 保活已启用：每 %s 小时自动刷新一次", hours)
         else:
             logger.info("token 保活未启用（deveco.keepalive_hours = 0）")
 
-    async def _call_upstream(stream: bool, url: str, headers: dict[str, str], body: dict[str, Any], session_id_value: str):
-        # 思维链剥离：流式按配置的模型清单缓冲剥离；非流式自动检测（见 _strip_thinking_nonstream）
-        strip_thinking = str(body.get("model", "")) in (config.deveco.thinking_models or [])
-        # 上游报错姿势不一（HTTP 4xx/5xx + error 对象、200 + error 帧、200 + error 对象，如新会话限流）：
-        # 统一摘出 error 并转成规范错误响应；401 保留刷新 token 后重试的路径
-        upstream = await client.post(url, headers=headers, json=body)
-        if upstream.status_code != 200:
-            if upstream.status_code == 401:
-                upstream.raise_for_status()
-            err = _extract_http_error(upstream)
-            status = _upstream_error_status(err)
-            logger.warning("上游 HTTP %s: %s", status, err)
-            return JSONResponse(status_code=status, content={"error": err})
-        if stream:
-            upstream_error = _extract_sse_error(upstream.text)
-            if upstream_error is not None:
-                status = _upstream_error_status(upstream_error)
-                logger.warning("上游流式错误 HTTP %s: %s", status, upstream_error)
-                return JSONResponse(status_code=status, content={"error": upstream_error})
-            return StreamingResponse(
-                _stream_response(upstream, session_id_value, strip_thinking, on_usage=_record_usage),
-                media_type="text/event-stream",
-            )
-        data = upstream.json()
-        if isinstance(data, dict) and "error" in data and "choices" not in data:
-            err = data["error"] if isinstance(data.get("error"), dict) else {"message": str(data.get("error"))}
-            status = _upstream_error_status(err)
-            logger.warning("上游错误 HTTP %s: %s", status, err)
-            return JSONResponse(status_code=status, content={"error": err})
-        if isinstance(data.get("usage"), dict) and data["usage"]:
-            _record_usage(_extract_anthropic_usage(data["usage"]))
-        else:
+    async def _stream_events(chunks: AsyncIterator[dict], model: str | None, est_in: int,
+                             initial_usage: dict | None, sample: PrefixSample):
+        def record_completed(usage):
+            prefix_meter.complete(sample)
+            _record_usage(usage)
+
+        try:
+            if model is not None:
+                async for event in openai_sse_to_anthropic_sse(
+                    chunks, model, estimated_input_tokens=est_in, initial_usage=initial_usage, on_usage=record_completed
+                ):
+                    yield event
+            else:
+                cumulative_usage = {}
+                async for chunk in chunks:
+                    usage = chunk.get("usage")
+                    if usage:
+                        cumulative_usage.update(usage)
+                        _normalize_openai_cache(usage, cumulative_usage)
+                    for choice in chunk["choices"]:
+                        choice.setdefault("delta", {}).setdefault("role", "assistant")
+                    yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
+                record_completed(_extract_anthropic_usage(cumulative_usage) if cumulative_usage else None)
+                yield "data: [DONE]\n\n"
+        except (UpstreamError, httpx.HTTPError, ValueError, TypeError, AttributeError) as exc:
+            message = str(exc) if isinstance(exc, UpstreamError) else "上游流式响应中断或格式错误"
+            stats["last_error"] = message
+            logger.warning("流式请求失败: %s", exc)
             _record_usage(None)
-        if isinstance(data, dict):
-            _strip_fake_cache(data.get("usage"))
-        return JSONResponse(content=_strip_thinking_nonstream(data))
+            payload = {"error": {"type": "api_error", "message": message}}
+            prefix = ""
+            if model is not None:
+                payload["type"] = "error"
+                prefix = "event: error\n"
+            yield f"{prefix}data: {json.dumps(payload, ensure_ascii=False)}\n\n"
+
+    async def _post_chat(url: str, headers: dict, body: dict, sample: PrefixSample, model: str | None, est_in: int):
+        request = client.build_request("POST", url, headers=headers, json=body)
+        response = await client.send(request, stream=True)
+        streaming = False
+        try:
+            if response.status_code == 401:
+                raise UpstreamError("华为登录已失效", 401)
+            if response.status_code != 200:
+                await response.aread()
+                error = _extract_http_error(response)
+                raise UpstreamError(str(error.get("message") or error), error=error)
+
+            if body["stream"] and "application/json" not in response.headers.get("content-type", "").lower():
+                # 先检查第一个有效帧，确保 4016、限流等仍能转成 HTTP 错误。
+                chunks = read_chunks(response)
+                first = await anext(chunks)
+                # DeepSeek 默认直接返回正文。GLM 等旧模型可能只给出结束标签。
+                bare = body["model"] in (config.deveco.thinking_models or []) and not body["model"].lower().startswith("deepseek")
+                normalized = normalize_chunks(first, chunks, bare)
+                result = _ChatStream(response, _stream_events(normalized, model, est_in, first.get("usage"), sample))
+                streaming = True
+                return result
+
+            await response.aread()
+            try:
+                data = response.json()
+            except ValueError as exc:
+                raise UpstreamError("上游未返回有效 JSON") from exc
+            if not isinstance(data, dict):
+                raise UpstreamError("上游响应格式错误")
+            check_error(data)
+            if body["stream"]:
+                raise UpstreamError("上游未返回流式响应")
+            choices = data.get("choices")
+            if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+                raise UpstreamError("上游未返回有效回复")
+            msg = choices[0].get("message")
+            if not isinstance(msg, dict) or not any(msg.get(key) for key in (
+                "content", "tool_calls", "function_call", "reasoning_content", "refusal"
+            )):
+                raise UpstreamError("上游回复为空")
+            if model is not None:
+                reported = bool(data.get("usage"))
+                data = openai_to_anthropic_response(data, model)
+                _record_usage(data["usage"] if reported else None)
+            else:
+                usage = data.get("usage")
+                _record_usage(_extract_anthropic_usage(usage) if usage else None)
+                _normalize_openai_cache(usage)
+                data = _strip_thinking_nonstream(data)
+            return JSONResponse(content=data)
+        finally:
+            if not streaming:
+                await response.aclose()
+
+    async def _call_upstream(url: str, headers: dict, body: dict, sample: PrefixSample,
+                             model: str | None = None, est_in: int = 0):
+        for attempt in range(2):
+            try:
+                response = await _post_chat(url, headers, body, sample, model, est_in)
+                if not body["stream"]:
+                    prefix_meter.complete(sample)
+                if sample.percent is not None:
+                    response.headers["X-DevEco-Estimated-Hit-Percent"] = str(sample.percent)
+                return response
+            except UpstreamError as exc:
+                error = exc.error
+                status = _upstream_error_status(error)
+                if status == 401:
+                    if attempt == 0 and await _try_refresh_token(headers["Authorization"]):
+                        headers["Authorization"] = f"Bearer {config.deveco.auth.access_token}"
+                        continue
+                    status = 502
+                    error = {"message": "华为登录已失效，自动刷新未能恢复，请在 DevEco2API 中重新登录",
+                             "code": "upstream_auth_failed"}
+                message = str(error.get("message") or error)
+                stats["last_error"] = message
+                logger.warning("上游 HTTP %s: %s", status, message)
+                if model is not None:
+                    return anthropic_error(status, message, "rate_limit_error" if status == 429 else "api_error")
+                return JSONResponse(status_code=status, content={"error": error})
 
     @app.post("/v1/chat/completions")
     async def chat_completions(
@@ -479,8 +620,9 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             raise HTTPException(status_code=401, detail="未登录华为账号，请先完成登录")
         try:
             request_body = await request.json()
-        except Exception as e:
-            raise HTTPException(status_code=400, detail=f"Invalid JSON: {e}")
+            _validate_and_select_tool(request_body, anthropic=False)
+        except ValueError as e:
+            return JSONResponse(status_code=400, content={"error": {"type": "invalid_request_error", "message": str(e)}})
 
         stream = request_body.get("stream", False)
         session_id_value = resolve_session_id(request_body, config)
@@ -508,85 +650,12 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
         )
 
         try:
-            return await _call_upstream(stream, url, deveco_headers, deveco_body, session_id_value)
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 401 and await _try_refresh_token():
-                deveco_headers = _build_deveco_headers(config, session_id_value, user_msg_id)
-                try:
-                    return await _call_upstream(stream, url, deveco_headers, deveco_body, session_id_value)
-                except httpx.HTTPStatusError as e2:
-                    text2 = e2.response.text
-                    stats["last_error"] = f"HTTP {e2.response.status_code}: {text2[:200]}"
-                    logger.error("刷新后上游请求失败 HTTP %s: %s", e2.response.status_code, text2[:500])
-                    raise HTTPException(status_code=502, detail=f"Upstream HTTP error: {text2[:500]}")
-            text = ""
-            try:
-                text = e.response.text
-            except Exception:
-                pass
-            stats["last_error"] = f"HTTP {getattr(e.response, 'status_code', '?')}: {text[:200]}"
-            logger.error("上游请求失败 HTTP %s: %s", getattr(e.response, "status_code", "?"), text[:500])
-            raise HTTPException(status_code=502, detail=f"Upstream HTTP error: {text[:500]}")
+            sample = prefix_meter.sample(request, request_body, deveco_body)
+            return await _call_upstream(url, deveco_headers, deveco_body, sample)
         except httpx.HTTPError as e:
             stats["last_error"] = str(e)
             logger.error("上游请求异常: %s", e)
             raise HTTPException(status_code=502, detail=f"Upstream error: {e}")
-
-    async def _call_upstream_anthropic(
-        stream: bool,
-        url: str,
-        headers: dict[str, str],
-        body: dict[str, Any],
-        response_model: str,
-        est_input_tokens: int = 0,
-    ):
-        strip_thinking = str(body.get("model", "")) in (config.deveco.thinking_models or [])
-        upstream = await client.post(url, headers=headers, json=body)
-        if upstream.status_code != 200:
-            if upstream.status_code == 401:
-                upstream.raise_for_status()
-            err = _extract_http_error(upstream)
-            status = _upstream_error_status(err)
-            msg = str(err.get("message") or err)
-            stats["last_error"] = f"Anthropic HTTP {status}: {msg[:200]}"
-            logger.warning("Anthropic 上游 HTTP %s: %s", status, err)
-            err_type = "rate_limit_error" if status == 429 else "api_error"
-            return anthropic_error(status, msg, err_type)
-
-        if stream:
-            upstream_error = _extract_sse_error(upstream.text)
-            if upstream_error is not None:
-                status = _upstream_error_status(upstream_error)
-                msg = str(upstream_error.get("message") or upstream_error)
-                stats["last_error"] = f"Anthropic SSE HTTP {status}: {msg[:200]}"
-                logger.warning("Anthropic 上游流式错误 HTTP %s: %s", status, upstream_error)
-                err_type = "rate_limit_error" if status == 429 else "api_error"
-                return anthropic_error(status, msg, err_type)
-            return StreamingResponse(
-                openai_sse_to_anthropic_sse(
-                    upstream,
-                    response_model,
-                    strip_thinking=strip_thinking,
-                    estimated_input_tokens=est_input_tokens,
-                    on_usage=_record_usage,
-                ),
-                media_type="text/event-stream",
-            )
-
-        data = upstream.json()
-        if isinstance(data, dict) and "error" in data and "choices" not in data:
-            err = data["error"] if isinstance(data.get("error"), dict) else {"message": str(data.get("error"))}
-            status = _upstream_error_status(err)
-            msg = str(err.get("message") or err)
-            stats["last_error"] = f"Anthropic HTTP {status}: {msg[:200]}"
-            err_type = "rate_limit_error" if status == 429 else "api_error"
-            return anthropic_error(status, msg, err_type)
-        converted = openai_to_anthropic_response(data, response_model)
-        if isinstance(data.get("usage"), dict) and data["usage"]:
-            _record_usage(converted.get("usage") or {})
-        else:
-            _record_usage(None)
-        return JSONResponse(content=converted)
 
     @app.post("/v1/messages")
     async def anthropic_messages(request: Request):
@@ -597,8 +666,9 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             return anthropic_error(401, "未登录华为账号，请先在 DevEco2API 应用中登录", "authentication_error")
         try:
             request_body = await request.json()
-        except Exception as e:
-            return anthropic_error(400, f"Invalid JSON: {e}", "invalid_request_error")
+            _validate_and_select_tool(request_body, anthropic=True)
+        except ValueError as e:
+            return anthropic_error(400, str(e), "invalid_request_error")
 
         stream = bool(request_body.get("stream", False))
         requested_model = str(request_body.get("model") or config.deveco.model)
@@ -624,23 +694,8 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
         est_in = estimate_input_tokens(request_body)
         deveco_headers = _build_deveco_headers(config, session_id_value, user_msg_id)
         try:
-            return await _call_upstream_anthropic(stream, url, deveco_headers, deveco_body, resolved_model, est_in)
-        except httpx.HTTPStatusError as e:
-            if e.response.status_code == 401 and await _try_refresh_token():
-                deveco_headers = _build_deveco_headers(config, session_id_value, user_msg_id)
-                try:
-                    return await _call_upstream_anthropic(stream, url, deveco_headers, deveco_body, resolved_model, est_in)
-                except httpx.HTTPStatusError as e2:
-                    text2 = e2.response.text
-                    stats["last_error"] = f"HTTP {e2.response.status_code}: {text2[:200]}"
-                    return anthropic_error(502, f"Upstream HTTP error: {text2[:500]}")
-            text = ""
-            try:
-                text = e.response.text
-            except Exception:
-                pass
-            stats["last_error"] = f"HTTP {getattr(e.response, 'status_code', '?')}: {text[:200]}"
-            return anthropic_error(502, f"Upstream HTTP error: {text[:500]}")
+            sample = prefix_meter.sample(request, request_body, deveco_body)
+            return await _call_upstream(url, deveco_headers, deveco_body, sample, resolved_model, est_in)
         except httpx.HTTPError as e:
             stats["last_error"] = str(e)
             return anthropic_error(502, f"Upstream error: {e}")
@@ -652,13 +707,16 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             return auth_err
         try:
             request_body = await request.json()
-        except Exception as e:
-            return anthropic_error(400, f"Invalid JSON: {e}", "invalid_request_error")
+            _validate_and_select_tool(request_body, anthropic=True)
+        except ValueError as e:
+            return anthropic_error(400, str(e), "invalid_request_error")
         return {"input_tokens": estimate_input_tokens(request_body)}
 
     # 配额查询缓存：桌面端每 3 秒轮询 /api/status，不必每次都打上游
-    quota_cache: dict[str, Any] = {"at": 0.0, "data": None}
-    quota_lock = asyncio.Lock()
+    quota_data = None
+    quota_next = 0.0
+    quota_failures = 0
+    quota_task = None
 
     async def _fetch_quota() -> Optional[dict[str, Any]]:
         """查询上游用量配额（POST /sse/codeGenie/queryUsageQuota）。
@@ -677,27 +735,21 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             "Chat-Id": chat_id(),
             "lang": "en",
         }
-        try:
-            resp = await client.post(url, headers=headers, json={})
-        except httpx.HTTPError as e:
-            logger.warning("查询用量配额失败: %s", e)
-            return None
-        if resp.status_code in (401, 403):
-            if await _try_refresh_token():
-                headers["Authorization"] = f"Bearer {config.deveco.auth.access_token}"
-                try:
-                    resp = await client.post(url, headers=headers, json={})
-                except httpx.HTTPError as e:
-                    logger.warning("刷新后查询用量配额失败: %s", e)
+        for attempt in range(2):
+            resp = await client.post(url, headers=headers, json={}, timeout=8.0)
+            expired = resp.status_code in (401, 403)
+            if not expired:
+                resp.raise_for_status()
+                payload = resp.json()
+                if not isinstance(payload, dict):
                     return None
-        if resp.status_code != 200:
-            logger.warning("查询用量配额 HTTP %s: %s", resp.status_code, resp.text[:200])
-            return None
-        try:
-            payload = resp.json()
-        except Exception:
-            return None
-        data = payload.get("data") if isinstance(payload, dict) else None
+                expired = str(payload.get("errorCode")) == "4016"
+            if not expired:
+                break
+            if attempt or not await _try_refresh_token(headers["Authorization"]):
+                return None
+            headers["Authorization"] = f"Bearer {config.deveco.auth.access_token}"
+        data = payload.get("data")
         if not isinstance(data, dict):
             return None
 
@@ -728,24 +780,34 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
         primary = "hourly" if "hourly" in periods else next(iter(periods))
         return {"primary": primary, "periods": periods}
 
-    async def _get_quota(max_age: float = 30.0) -> Optional[dict[str, Any]]:
-        now = time.monotonic()
-        cached = quota_cache["data"]
-        if cached is not None and now - quota_cache["at"] < max_age:
-            return cached
-        async with quota_lock:
-            # 等锁期间可能已被其他请求刷新
-            if quota_cache["data"] is not None and time.monotonic() - quota_cache["at"] < max_age:
-                return quota_cache["data"]
+    async def _refresh_quota() -> None:
+        nonlocal quota_data, quota_next, quota_failures
+        try:
             data = await _fetch_quota()
-            if data is not None:
-                quota_cache["data"] = data
-                quota_cache["at"] = time.monotonic()
-            return quota_cache["data"]
+            if data is None:
+                raise ValueError("上游未返回有效配额")
+        except (httpx.HTTPError, ValueError, TypeError, OverflowError) as exc:
+            delays = (5, 15, 30, 60)
+            delay = delays[min(quota_failures, len(delays) - 1)]
+            if quota_failures == 0:
+                logger.warning("查询用量配额失败，开始退避重试: %s", exc)
+            quota_failures += 1
+            quota_next = time.monotonic() + delay
+            if quota_data:
+                quota_data["stale"] = True
+            return
+        quota_data = dict(data, updated_at=datetime.now().strftime("%Y-%m-%d %H:%M:%S"), stale=False)
+        quota_failures = 0
+        quota_next = time.monotonic() + 30
 
     @app.get("/api/status")
     async def api_status(refresh_quota: bool = False):
-        quota = await _get_quota(max_age=0.0 if refresh_quota else 30.0)
+        nonlocal quota_task
+        if config.deveco.auth.access_token and (refresh_quota or time.monotonic() >= quota_next):
+            if quota_task is None or quota_task.done():
+                quota_task = asyncio.create_task(_refresh_quota())
+            if refresh_quota:
+                await asyncio.shield(quota_task)
         return {
             "status": "ok",
             "logged_in": bool(config.deveco.auth.access_token),
@@ -759,8 +821,9 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
             "pass_through_images": config.deveco.pass_through_images,
             "request_count": stats["request_count"],
             "last_model": stats["last_model"],
+            "estimated_hit_percent": prefix_meter.latest,
             "last_error": stats["last_error"],
-            "quota": quota,
+            "quota": quota_data,
             "usage": dict(usage_totals, total_tokens=usage_totals["input_tokens"] + usage_totals["output_tokens"]),
         }
 
@@ -769,91 +832,6 @@ def _create_app(config: Config, config_path: str = "config.toml") -> FastAPI:
         return {"status": "ok"}
 
     return app
-
-
-async def _stream_response(
-    upstream: httpx.Response,
-    session_id_value: str,
-    strip_thinking: bool = False,
-    on_usage: Optional[Callable[[Optional[dict[str, Any]]], None]] = None,
-) -> AsyncGenerator[str, None]:
-    """转发上游 SSE。
-
-    strip_thinking=True 时（思考模型），首个 </think> 之前的内容是上游未剥离的
-    思维链：先缓冲，边界出现后单帧下发 reasoning_content；流结束仍无边界
-    （模型未思考/被截断）则整段按正文兜底，宁可不剥离也不丢内容。
-    """
-    holding = strip_thinking
-    buf = ""
-    template: dict[str, Any] = {}
-    last_usage: Optional[dict[str, int]] = None
-    try:
-        async for line in upstream.aiter_lines():
-            if not line:
-                continue
-            if not line.startswith("data: "):
-                continue
-            payload = line[6:].strip()
-            if not payload:  # 上游偶发空 data: 帧（限流场景见过），直接跳过
-                continue
-            if payload == "[DONE]":
-                if holding and buf:
-                    yield _sse_chunk(template, {"content": buf})
-                yield "data: [DONE]\n\n"
-                continue
-            try:
-                chunk = json.loads(payload)
-            except json.JSONDecodeError:
-                yield f"data: {payload}\n\n"
-                continue
-            template = chunk
-
-            # 上游 vLLM 会在每一个 chunk 都附带上 usage（实测一条流里有 6 帧），
-            # 所以这里只记录「最后一次」usage，等流结束再回调一次，不能每帧都计。
-            chunk_usage = chunk.get("usage")
-            if isinstance(chunk_usage, dict) and chunk_usage:
-                # 先取出真实数值（_extract_anthropic_usage 只认 prompt_tokens 等可信字段），
-                # 再把每帧里恒为 prompt_tokens-1 的伪缓存字段剔掉，避免转发给客户端造成误读
-                last_usage = _extract_anthropic_usage(chunk_usage)
-                _strip_fake_cache(chunk_usage)
-
-            # 标准化为 OpenAI 格式
-            if "choices" in chunk:
-                for choice in chunk.get("choices", []):
-                    delta = choice.get("delta", {})
-                    if "role" not in delta:
-                        delta.setdefault("role", "assistant")
-
-            if holding and chunk.get("choices"):
-                # ponytail: 上游恒为单 choice，思维链剥离只处理第一个 choice
-                choice = chunk["choices"][0]
-                delta = choice.get("delta") or {}
-                content = delta.get("content") or ""
-                if content:
-                    buf += content
-                    if THINK_END in buf:
-                        think, _, rest = buf.partition(THINK_END)
-                        holding, buf = False, ""
-                        if think.strip():
-                            yield _sse_chunk(template, {"role": "assistant", "reasoning_content": think})
-                        delta["content"] = rest.lstrip()
-                    else:
-                        delta["content"] = ""  # 思维链阶段：内容暂存缓冲，仅透传结构帧保活
-                if holding and buf and choice.get("finish_reason"):
-                    yield _sse_chunk(template, {"content": buf})
-                    holding, buf = False, ""
-            yield f"data: {json.dumps(chunk, ensure_ascii=False)}\n\n"
-
-        # 流结束（[DONE] 或自然结束）后，只回调一次最终 usage。
-        # 整条流都没拿到 usage（如客户端中途断开、上游出错结束）也要记一次「未上报」，
-        # 否则这次请求连 requests 都不会计入，统计会漏。
-        if on_usage is not None:
-            try:
-                on_usage(last_usage)
-            except Exception:
-                pass
-    finally:
-        await upstream.aclose()
 
 
 def create_app(config: Config, config_path: str = "config.toml") -> FastAPI:

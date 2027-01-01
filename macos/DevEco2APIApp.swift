@@ -56,6 +56,7 @@ struct BackendStatus: Decodable {
     let last_error: String?
     let quota: QuotaInfo?
     let usage: UsageTotals?
+    let estimated_hit_percent: Double?
 }
 
 /// 本次运行内的 token 用量累计（后端从上游 usage 累加，不是估算）。
@@ -95,6 +96,8 @@ struct QuotaInfo: Decodable {
     }
     let primary: String
     let periods: [String: Period]
+    let stale: Bool?
+    let updated_at: String?
 
     var current: Period? { periods[primary] ?? periods.values.first }
 
@@ -128,6 +131,7 @@ final class ProxyController: ObservableObject {
     @Published var requestCount = 0
     @Published var quota: QuotaInfo?
     @Published var usage: UsageTotals?
+    @Published var estimatedHitPercent: Double?
     @Published var isRefreshingQuota = false
     @Published var lastError = ""
     @Published var availableModels: [String] = []
@@ -317,21 +321,23 @@ final class ProxyController: ObservableObject {
         let script = """
         import json, sys, pathlib
         sys.path.insert(0, sys.argv[1])
-        from deveco2api.config import Config, load_config, save_config
-        p = pathlib.Path(sys.argv[2])
-        cfg = load_config(p) if p.exists() else Config()
+        from deveco2api.config import edit_config
         upd = json.loads(sys.argv[3])
-        cfg.server.host = upd["host"]
-        cfg.server.port = int(upd["port"])
-        cfg.server.api_key = upd["api_key"]
-        cfg.deveco.model = upd["model"]
-        cfg.deveco.session_reuse = bool(upd["session_reuse"])
-        cfg.deveco.auto_map_claude_models = bool(upd["auto_map_claude_models"])
-        cfg.deveco.pass_through_images = bool(upd["pass_through_images"])
-        save_config(cfg, p)
+        with edit_config(sys.argv[2]) as cfg:
+            cfg.server.host = upd["host"]
+            cfg.server.port = int(upd["port"])
+            cfg.server.api_key = upd["api_key"]
+            cfg.deveco.model = upd["model"]
+            cfg.deveco.session_reuse = bool(upd["session_reuse"])
+            cfg.deveco.auto_map_claude_models = bool(upd["auto_map_claude_models"])
+            cfg.deveco.pass_through_images = bool(upd["pass_through_images"])
         print("OK")
         """
-        _ = runPythonHelper(script: script, args: [backendDir.path, configURL.path, jsonStr])
+        guard runPythonHelper(script: script, args: [backendDir.path, configURL.path, jsonStr])?
+            .trimmingCharacters(in: .whitespacesAndNewlines) == "OK" else {
+            appendLog("配置保存失败，请检查配置文件")
+            return
+        }
         appendLog("配置已保存 (model=\(settings.model), port=\(portInt), session_reuse=\(settings.sessionReuse))")
     }
 
@@ -579,6 +585,7 @@ final class ProxyController: ObservableObject {
             lastError = st.last_error ?? ""
             quota = st.quota
             usage = st.usage
+            estimatedHitPercent = st.estimated_hit_percent
             return true
         } catch {
             return false
@@ -598,6 +605,7 @@ final class ProxyController: ObservableObject {
             let st = try JSONDecoder().decode(BackendStatus.self, from: data)
             quota = st.quota
             usage = st.usage
+            estimatedHitPercent = st.estimated_hit_percent
         } catch {
             appendLog("刷新用量失败: \(error.localizedDescription)")
         }
@@ -1109,6 +1117,11 @@ struct ContentView: View {
                                 .progressViewStyle(.linear)
                                 .tint(quotaColor(p.percent_left))
                             HStack {
+                                if quota.stale == true {
+                                    Text("上次更新 " + (quota.updated_at ?? ""))
+                                        .font(.caption2)
+                                        .foregroundStyle(.secondary)
+                                }
                                 Text(quota.periodLabel + (p.reset_time.map { " · 重置：\($0)" } ?? ""))
                                     .font(.caption2)
                                     .foregroundStyle(.secondary)
@@ -1155,15 +1168,24 @@ struct ContentView: View {
                                 value: u.cacheReadValue,
                                 symbol: "bolt.circle",
                                 tint: .orange,
-                                note: "上游未提供"
+                                note: u.cacheReadValue > 0 ? nil : "上游未提供"
                             )
                             usageBreakdownRow(
                                 label: "缓存写入",
                                 value: u.cacheCreationValue,
                                 symbol: "square.and.arrow.down",
                                 tint: .purple,
-                                note: "上游未提供"
+                                note: u.cacheCreationValue > 0 ? nil : "上游未提供"
                             )
+                            if let percent = controller.estimatedHitPercent {
+                                HStack {
+                                    Text("最近请求前缀复用（估算）")
+                                    Spacer()
+                                    Text("~\(percent, specifier: "%.1f")%").monospacedDigit()
+                                }
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                            }
                             HStack {
                                 Text("请求")
                                     .font(.caption)

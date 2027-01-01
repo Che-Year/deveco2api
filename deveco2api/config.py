@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+import os
+import tempfile
 import tomllib
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -191,25 +194,51 @@ def load_config(path: str | Path = "config.toml") -> Config:
     return Config.from_dict(data)
 
 
+@contextmanager
+def _config_lock(path: Path):
+    # 独立锁文件在原子替换后仍指向同一个文件，Windows 端与 ConfigStore 共用。
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.with_name(path.name + ".lock").open("a+b") as lock:
+        if os.name == "nt":
+            import msvcrt
+
+            lock.seek(0)
+            msvcrt.locking(lock.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX)
+        yield
+
+
+def _write_config(config: Config, path: Path) -> None:
+    tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
+    try:
+        with tmp:
+            tomli_w.dump(config.to_dict(), tmp)
+            tmp.flush()
+            os.fsync(tmp.fileno())
+        os.replace(tmp.name, path)
+    finally:
+        Path(tmp.name).unlink(missing_ok=True)
+
+
 def save_config(config: Config, path: str | Path = "config.toml") -> None:
     path = Path(path)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("wb") as f:
-        tomli_w.dump(config.to_dict(), f)
+    with _config_lock(path):
+        _write_config(config, path)
+
+
+@contextmanager
+def edit_config(path: str | Path, default: Config | None = None):
+    """持锁读取并合并字段。已存在但无法解析的文件保留原样。"""
+    path = Path(path)
+    with _config_lock(path):
+        config = load_config(path) if path.exists() else (default or Config())
+        yield config
+        _write_config(config, path)
 
 
 def save_auth_to_config(config: Config, path: str | Path = "config.toml") -> None:
-    """只把 auth token 写回配置文件，不覆盖用户改过的其他设置。
-
-    token 刷新（keepalive / 401 重试 / 登录）时手里的 config 可能是进程启动时的旧快照：
-    用户在桌面端把 model 换成新模型后，旧的整份 save_config 会把 model 写回旧值
-    （实测换成 1214 后又被保活刷新改回 1017）。所以写回前先读磁盘上最新的配置，
-    只替换 auth 部分；读不到就退回整份写。
-    """
-    path = Path(path)
-    try:
-        fresh = load_config(path)
-    except Exception:
-        fresh = config
-    fresh.deveco.auth = config.deveco.auth
-    save_config(fresh, path)
+    with edit_config(path, config) as fresh:
+        fresh.deveco.auth = config.deveco.auth

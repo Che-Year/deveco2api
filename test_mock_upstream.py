@@ -221,7 +221,7 @@ class MockUpstream(BaseHTTPRequestHandler):
         elif self.path == "/sse/codeGenie/maas/v2/chat/completions":
             REQS.append({"kind": "chat_stream", "auth": self.headers.get("Authorization", "")})
             if not self._token_ok():
-                self._json(401, {"error": "token expired"})
+                self._json(200, {"errorCode": 4016, "errorMsg": "invalid accessToken."})
                 return
             if STATE["rl_stream"]:
                 self._sse_rate_limit()
@@ -319,6 +319,31 @@ def main() -> int:
         stream_reqs = [q for q in REQS if q["kind"] == "chat_stream"]
         assert len(stream_reqs) == 1 and stream_reqs[0]["auth"] == f"Bearer {NEW_TOKEN}"
         print("[+] 流式：SSE 透传 + [DONE]（上游空帧已剔除），内容拼装正确")
+
+        # 真实上游会用普通 JSON 返回 4016，不能当成空 SSE 成功结束。
+        for endpoint, marker in [("/v1/chat/completions", "[DONE]"), ("/v1/messages", "message_stop")]:
+            config.deveco.auth.access_token = OLD_TOKEN
+            request = {"model": "GLM-5.1", "messages": [{"role": "user", "content": "ping"}],
+                       "stream": True, "max_tokens": 128}
+            before = len(REQS)
+            r = client.post(endpoint, headers=hdr, json=request)
+            assert r.status_code == 200 and marker in r.text, r.text
+            chunks = [json.loads(line[6:]) for line in r.text.splitlines()
+                      if line.startswith("data: ") and line != "data: [DONE]"]
+            if endpoint == "/v1/messages":
+                answer = "".join(chunk.get("delta", {}).get("text", "") for chunk in chunks)
+            else:
+                answer = "".join(chunk["choices"][0]["delta"].get("content", "") for chunk in chunks)
+                assert chunks[-1]["choices"][0]["finish_reason"] == "stop"
+            assert answer == "pong", r.text
+            assert [q["kind"] for q in REQS[before:]] == ["chat_stream", "refresh", "chat_stream"]
+
+            config.deveco.auth.access_token = OLD_TOKEN
+            config.deveco.auth.jwt_token = ""
+            r = client.post(endpoint, headers=hdr, json=request)
+            assert r.status_code == 502 and "重新登录" in r.json()["error"]["message"], r.text
+            config.deveco.auth.jwt_token = "jwt-1"
+            config.deveco.auth.access_token = NEW_TOKEN
 
         # 运行期刷新后的 token 已写回配置文件
         cfg_text = (tmpdir / "config.toml").read_text(encoding="utf-8")

@@ -487,7 +487,7 @@ public sealed partial class MainWindow : Window
             _lastUserName = status.UserName;
             SetAccountUi(status.LoggedIn, status.UserName);
             UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
-            UpdateUsageUi(status.Usage);
+            UpdateUsageUi(status.Usage, status.EstimatedHitPercent);
             if (status.RequestCount > 0)
             {
                 RequestCountText.Text = $"本次运行已转发 {status.RequestCount} 次请求";
@@ -527,13 +527,14 @@ public sealed partial class MainWindow : Window
             "monthly" => "每月额度",
             _ => "额度",
         };
+        if (quota.StaleAt is not null) label += $" · 上次更新 {quota.StaleAt}";
         QuotaResetText.Text = string.IsNullOrWhiteSpace(p.ResetTime)
             ? label
             : $"{label} · 重置：{p.ResetTime}";
     }
 
     /// <summary>根据后端返回的 usage 刷新用量统计卡片；无数据时隐藏（旧后端没有该字段）。</summary>
-    private void UpdateUsageUi(UsageTotals? usage)
+    private void UpdateUsageUi(UsageTotals? usage, double? estimatedHitPercent)
     {
         if (usage is null)
         {
@@ -541,6 +542,10 @@ public sealed partial class MainWindow : Window
             return;
         }
         UsageSection.Visibility = Visibility.Visible;
+        UsagePrefixText.Visibility = estimatedHitPercent.HasValue ? Visibility.Visible : Visibility.Collapsed;
+        UsagePrefixText.Text = $"最近请求前缀复用（估算）  ~{estimatedHitPercent:F1}%";
+        CacheReadNote.Visibility = usage.CacheReadInputTokens > 0 ? Visibility.Collapsed : Visibility.Visible;
+        CacheWriteNote.Visibility = usage.CacheCreationInputTokens > 0 ? Visibility.Collapsed : Visibility.Visible;
         UsageTotalText.Text = FormatTokenCount(usage.TotalTokens);
         UsageInputText.Text = FormatTokenCount(usage.InputTokens);
         UsageOutputText.Text = FormatTokenCount(usage.OutputTokens);
@@ -591,7 +596,7 @@ public sealed partial class MainWindow : Window
                 return;
             }
             UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
-            UpdateUsageUi(status.Usage);
+            UpdateUsageUi(status.Usage, status.EstimatedHitPercent);
         }
         catch (Exception ex)
         {

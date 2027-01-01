@@ -222,6 +222,20 @@ public sealed class ConfigStore
             throw new InvalidOperationException("配置文件不存在，已取消保存以保护现有设置。请重新启动 DevEco2API。");
         }
 
+        using var configLock = new FileStream(ConfigPath + ".lock", FileMode.OpenOrCreate,
+            FileAccess.ReadWrite, FileShare.ReadWrite);
+        for (var attempt = 0; ; attempt++)
+        {
+            try
+            {
+                configLock.Lock(0, 1);
+                break;
+            }
+            catch (IOException) when (attempt < 20)
+            {
+                Thread.Sleep(25);
+            }
+        }
         string raw;
         try
         {

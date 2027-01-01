@@ -358,7 +358,7 @@
                                     <TextBlock Grid.Column="1" Text="缓存命中" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
                                     <Border Grid.Column="2" HorizontalAlignment="Left" VerticalAlignment="Center"
                                             Background="#14000000" CornerRadius="8" Padding="6,1">
-                                        <TextBlock Text="上游未提供" FontSize="10.5" Foreground="#7A7D85" />
+                                        <TextBlock x:Name="CacheReadNote" Text="上游未提供" FontSize="10.5" Foreground="#7A7D85" />
                                     </Border>
                                     <TextBlock x:Name="UsageCacheReadText" Grid.Column="3" Text="0" FontSize="13" Foreground="#9A9DA4"
                                                HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" />
@@ -374,11 +374,13 @@
                                     <TextBlock Grid.Column="1" Text="缓存写入" FontSize="12.5" Foreground="#6B6E76" VerticalAlignment="Center" />
                                     <Border Grid.Column="2" HorizontalAlignment="Left" VerticalAlignment="Center"
                                             Background="#14000000" CornerRadius="8" Padding="6,1">
-                                        <TextBlock Text="上游未提供" FontSize="10.5" Foreground="#7A7D85" />
+                                        <TextBlock x:Name="CacheWriteNote" Text="上游未提供" FontSize="10.5" Foreground="#7A7D85" />
                                     </Border>
                                     <TextBlock x:Name="UsageCacheCreateText" Grid.Column="3" Text="0" FontSize="13" Foreground="#9A9DA4"
                                                HorizontalAlignment="Right" VerticalAlignment="Center" FontFamily="Consolas" />
                                 </Grid>
+                                <TextBlock x:Name="UsagePrefixText" FontSize="12" Foreground="#6B6E76"
+                                           Visibility="Collapsed" />
                                 <Grid ColumnSpacing="8">
                                     <Grid.ColumnDefinitions>
                                         <ColumnDefinition Width="Auto" />

@@ -14,13 +14,14 @@ from __future__ import annotations
 
 import json
 import uuid
+from collections.abc import AsyncIterator
 from typing import Any, AsyncGenerator, Callable, Optional
 
-import httpx
 from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from .config import Config
+from .streaming import UpstreamError
 
 THINK_OPEN = "<think>"
 THINK_END = "</think>"
@@ -310,24 +311,24 @@ def _parse_tool_args(raw: str) -> dict[str, Any]:
         return {"raw": raw}
 
 
+def _cache_hits(usage: dict) -> int | None:
+    """优先采用明确的命中计数，过滤 DevEco 新请求也返回的总输入减一。"""
+    prompt = usage.get("prompt_tokens")
+    for key in ("cache_read_input_tokens", "prompt_cache_hit_tokens"):
+        hits = usage.get(key)
+        if type(hits) is int and hits >= 0 and (type(prompt) is not int or hits <= prompt):
+            return hits
+    details = usage.get("prompt_tokens_details")
+    hits = details.get("cached_tokens") if isinstance(details, dict) else None
+    if type(prompt) is not int or type(hits) is not int or not 0 <= hits <= prompt:
+        return None
+    if hits > 0 and hits == prompt - 1:
+        return None
+    return hits
+
+
 def _extract_anthropic_usage(usage: Any) -> dict[str, int]:
-    """从 OpenAI/DeepSeek usage 对象中提取 Anthropic 规范的 token 统计。
-
-    实测 DevEco 上游（DeepSeek-V4.1-Flash-1017）的 usage 形如：
-        {"prompt_tokens": 2022, "completion_tokens": 32,
-         "prompt_tokens_details": {"cached_tokens": 2021}}
-    其中 ``prompt_tokens_details.cached_tokens`` **恒等于 prompt_tokens - 1**，
-    与 prompt 内容、长度、会话是否重复都无关（短 prompt 12→11、长文 2022→2021、
-    全新内容 1452→1451 都是差 1），并非真实缓存命中。
-
-    因此：
-    - ``input_tokens`` 取 ``prompt_tokens``（真实输入总量），不再减去 cached_tokens
-      （否则恒为 1）；仅当上游给出可信的缓存字段时才按 Anthropic 语义扣除；
-    - ``cache_read_input_tokens`` 不采信 ``prompt_tokens_details.cached_tokens``，
-      只采信其他上游明确给出的 ``prompt_cache_hit_tokens`` / ``cache_read_input_tokens`` /
-      ``cache_creation_input_tokens`` 字段；
-    - ``output_tokens`` 取 ``completion_tokens``（实测准确，含 reasoning tokens）。
-    """
+    """将上游输入总数拆分为普通输入、缓存读取和缓存写入。"""
     if not isinstance(usage, dict):
         return {
             "input_tokens": 0,
@@ -337,15 +338,12 @@ def _extract_anthropic_usage(usage: Any) -> dict[str, int]:
         }
     prompt_tokens = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
     output_tokens = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
-    # 仅当上游给出 Anthropic 风格 / DeepSeek 源生的缓存字段时才采信，
-    # 忽略实测恒为 prompt_tokens-1 的 prompt_tokens_details.cached_tokens。
-    cache_read = int(usage.get("cache_read_input_tokens") or usage.get("prompt_cache_hit_tokens") or 0)
+    cache_read = _cache_hits(usage) or 0
     cache_creation = int(usage.get("cache_creation_input_tokens") or 0)
-    # Anthropic 规范中 input_tokens 为未命中缓存的输入。只有可信的 cache_read 字段
-    # （prompt_cache_hit_tokens / cache_read_input_tokens）才从 prompt_tokens 中扣除；
+    # OpenAI 的总输入包含读取和写入缓存的部分；Anthropic 分三项报告。
     # 若上游是 Anthropic 原生形态（input_tokens 本身已是不含缓存的值），不做扣除。
-    if "prompt_tokens" in usage and cache_read > 0:
-        input_tokens = max(0, prompt_tokens - cache_read)
+    if "prompt_tokens" in usage:
+        input_tokens = max(0, prompt_tokens - cache_read - cache_creation)
     else:
         input_tokens = max(0, prompt_tokens)
     return {
@@ -418,10 +416,10 @@ def _sse_event(event: str, payload: dict[str, Any]) -> str:
 
 
 async def openai_sse_to_anthropic_sse(
-    upstream: httpx.Response,
+    chunks: AsyncIterator[dict],
     response_model: str,
-    strip_thinking: bool = False,
     estimated_input_tokens: int = 0,
+    initial_usage: dict | None = None,
     on_usage: Optional[Callable[[Optional[dict[str, int]]], None]] = None,
 ) -> AsyncGenerator[str, None]:
     """将上游 OpenAI SSE 实时翻译为标准 Anthropic Messages SSE 事件流。
@@ -433,9 +431,7 @@ async def openai_sse_to_anthropic_sse(
     next_index = 0
     open_block_type: Optional[str] = None  # "thinking" | "text" | "tool_use"
     open_block_index: Optional[int] = None
-    open_tool_oai_index: Optional[int] = None
-    tool_state: dict[int, dict[str, Any]] = {}  # oai_idx -> {id, name, block_idx, args_sent}
-    saw_tool_calls = False
+    tool_state: dict[int, dict[str, Any]] = {}
     finish_reason: Optional[str] = None
     input_tokens = max(0, int(estimated_input_tokens or 0))
     cache_read_input_tokens = 0
@@ -444,8 +440,6 @@ async def openai_sse_to_anthropic_sse(
     emitted_chars = 0
     saw_upstream_usage = False
 
-    holding_think = strip_thinking
-    think_buf = ""
 
     def _start_block(btype: str, block_obj: dict[str, Any]) -> str:
         nonlocal next_index, open_block_type, open_block_index
@@ -460,13 +454,12 @@ async def openai_sse_to_anthropic_sse(
         })
 
     def _close_open_block() -> Optional[str]:
-        nonlocal open_block_type, open_block_index, open_tool_oai_index
+        nonlocal open_block_type, open_block_index
         if open_block_index is None:
             return None
         idx = open_block_index
         open_block_type = None
         open_block_index = None
-        open_tool_oai_index = None
         return _sse_event("content_block_stop", {
             "type": "content_block_stop",
             "index": idx,
@@ -504,45 +497,12 @@ async def openai_sse_to_anthropic_sse(
         }))
         return events
 
-    def _emit_tool_delta(tc: dict[str, Any]) -> list[str]:
-        nonlocal saw_tool_calls, open_tool_oai_index
-        events: list[str] = []
-        saw_tool_calls = True
-        oai_idx = int(tc.get("index", 0))
-        func = tc.get("function") or {}
-        st = tool_state.get(oai_idx)
-
-        if st is None:
-            closed = _close_open_block()
-            if closed:
-                events.append(closed)
-            tc_id = str(tc.get("id") or _gen_tool_id())
-            tc_name = str(func.get("name") or "")
-            start_evt = _start_block("tool_use", {
-                "type": "tool_use",
-                "id": tc_id,
-                "name": tc_name,
-                "input": {},
-            })
-            open_tool_oai_index = oai_idx
-            st = {"id": tc_id, "name": tc_name, "block_idx": open_block_index}
-            tool_state[oai_idx] = st
-            events.append(start_evt)
-        elif open_tool_oai_index != oai_idx:
-            closed = _close_open_block()
-            if closed:
-                events.append(closed)
-            # Re-open would violate Anthropic index ordering; only append if still current
-            open_tool_oai_index = oai_idx
-
-        args_piece = func.get("arguments")
-        if args_piece:
-            events.append(_sse_event("content_block_delta", {
-                "type": "content_block_delta",
-                "index": st["block_idx"],
-                "delta": {"type": "input_json_delta", "partial_json": str(args_piece)},
-            }))
-        return events
+    # CC Switch 会在 message_start 锁定输入量，不能用本地估算覆盖上游首帧。
+    if initial_usage and ("prompt_tokens" in initial_usage or "input_tokens" in initial_usage):
+        first_usage = _extract_anthropic_usage(initial_usage)
+        input_tokens = first_usage["input_tokens"]
+        cache_read_input_tokens = first_usage["cache_read_input_tokens"]
+        cache_creation_input_tokens = first_usage["cache_creation_input_tokens"]
 
     yield _sse_event("message_start", {
         "type": "message_start",
@@ -556,162 +516,114 @@ async def openai_sse_to_anthropic_sse(
             "stop_sequence": None,
             "usage": {
                 "input_tokens": input_tokens,
-                "cache_read_input_tokens": 0,
-                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": cache_read_input_tokens,
+                "cache_creation_input_tokens": cache_creation_input_tokens,
                 "output_tokens": 0,
             },
         },
     })
 
-    try:
-        async for line in upstream.aiter_lines():
-            if not line or not line.startswith("data: "):
-                continue
-            payload = line[6:].strip()
-            if not payload:
-                continue
-            if payload == "[DONE]":
-                break
-            try:
-                chunk = json.loads(payload)
-            except json.JSONDecodeError:
-                continue
+    cumulative_usage = {}
+    async for chunk in chunks:
+        usage = chunk.get("usage")
+        if isinstance(usage, dict) and usage:
+            cumulative_usage.update(usage)
+            parsed_usage = _extract_anthropic_usage(cumulative_usage)
+            if "prompt_tokens" in cumulative_usage or "input_tokens" in cumulative_usage:
+                input_tokens = parsed_usage["input_tokens"]
+                cache_read_input_tokens = parsed_usage["cache_read_input_tokens"]
+                cache_creation_input_tokens = parsed_usage["cache_creation_input_tokens"]
+            if parsed_usage["output_tokens"] > 0:
+                output_tokens = parsed_usage["output_tokens"]
+            # 只要收到上游的 usage 帧就认为上游给出了统计（即便 completion_tokens 为 0），
+            # 避免极短响应被当成「上游没给 usage」而退回字符数估算。
+            saw_upstream_usage = True
 
-            if isinstance(chunk.get("error"), dict):
-                err = chunk["error"]
-                yield _sse_event("error", {
-                    "type": "error",
-                    "error": {
-                        "type": err.get("type", "api_error"),
-                        "message": err.get("message", "Upstream stream error"),
-                    },
-                })
-                return
+        choices = chunk.get("choices") or []
+        if not choices:
+            continue
+        choice = choices[0]
+        delta = choice.get("delta") or {}
 
-            usage = chunk.get("usage")
-            if isinstance(usage, dict) and usage:
-                parsed_usage = _extract_anthropic_usage(usage)
-                if parsed_usage["input_tokens"] > 0 or parsed_usage["cache_read_input_tokens"] > 0:
-                    input_tokens = parsed_usage["input_tokens"]
-                    cache_read_input_tokens = parsed_usage["cache_read_input_tokens"]
-                    cache_creation_input_tokens = parsed_usage["cache_creation_input_tokens"]
-                if parsed_usage["output_tokens"] > 0:
-                    output_tokens = parsed_usage["output_tokens"]
-                # 只要收到上游的 usage 帧就认为上游给出了统计（即便 completion_tokens 为 0），
-                # 避免极短响应被当成「上游没给 usage」而退回字符数估算。
-                saw_upstream_usage = True
+        if choice.get("finish_reason"):
+            finish_reason = choice.get("finish_reason")
 
-            choices = chunk.get("choices") or []
-            if not choices:
-                continue
-            choice = choices[0]
-            delta = choice.get("delta") or {}
-
-            if choice.get("finish_reason"):
-                finish_reason = choice.get("finish_reason")
-
-            reasoning = delta.get("reasoning_content")
-            if reasoning:
-                emitted_chars += len(str(reasoning))
-                for evt in _emit_thinking(str(reasoning)):
-                    yield evt
-
-            content = delta.get("content")
-            if content:
-                content_str = str(content)
-                emitted_chars += len(content_str)
-                if holding_think:
-                    think_buf += content_str
-                    if THINK_END in think_buf:
-                        think_part, _, rest = think_buf.partition(THINK_END)
-                        holding_think = False
-                        think_buf = ""
-                        think_part = think_part.replace(THINK_OPEN, "").strip()
-                        if think_part:
-                            for evt in _emit_thinking(think_part):
-                                yield evt
-                        rest = rest.lstrip()
-                        if rest:
-                            for evt in _emit_text(rest):
-                                yield evt
-                else:
-                    # 即使不在 strip_thinking 模式，如果模型首帧自带 <think> 也尽量识别
-                    if not open_block_type and think_buf == "" and content_str.lstrip().startswith(THINK_OPEN):
-                        holding_think = True
-                        think_buf = content_str
-                        if THINK_END in think_buf:
-                            think_part, _, rest = think_buf.partition(THINK_END)
-                            holding_think = False
-                            think_buf = ""
-                            think_part = think_part.replace(THINK_OPEN, "").strip()
-                            if think_part:
-                                for evt in _emit_thinking(think_part):
-                                    yield evt
-                            rest = rest.lstrip()
-                            if rest:
-                                for evt in _emit_text(rest):
-                                    yield evt
-                    else:
-                        for evt in _emit_text(content_str):
-                            yield evt
-
-            tool_calls = delta.get("tool_calls") or []
-            for tc in tool_calls:
-                if isinstance(tc, dict):
-                    if holding_think and think_buf:
-                        # 工具调用开始了但没看到 </think>，兜底 flush
-                        for evt in _emit_text(think_buf):
-                            yield evt
-                        holding_think = False
-                        think_buf = ""
-                    for evt in _emit_tool_delta(tc):
-                        yield evt
-
-        # 流结束兜底 flush 未闭合的 think_buf
-        if holding_think and think_buf:
-            for evt in _emit_text(think_buf):
+        reasoning = delta.get("reasoning_content")
+        if reasoning:
+            emitted_chars += len(str(reasoning))
+            for evt in _emit_thinking(str(reasoning)):
                 yield evt
 
+        content = delta.get("content")
+        if content:
+            emitted_chars += len(content)
+            for evt in _emit_text(content):
+                yield evt
+
+        # OpenAI 可交错发送多个函数的参数，Anthropic 的内容块必须顺序关闭。
+        for call in delta.get("tool_calls") or []:
+            index = int(call.get("index", 0))
+            state = tool_state.setdefault(index, {"id": "", "name": "", "parts": []})
+            function = call.get("function") or {}
+            state["id"] = call.get("id") or state["id"]
+            state["name"] += function.get("name") or ""
+            state["parts"].append(function.get("arguments") or "")
+
+    closed = _close_open_block()
+    if closed:
+        yield closed
+    saw_tool_calls = bool(tool_state)
+    for index in sorted(tool_state):
+        state = tool_state[index]
+        if not state["name"]:
+            raise UpstreamError("上游工具调用缺少名称")
+        arguments = "".join(state["parts"]) or "{}"
+        try:
+            parsed = json.loads(arguments)
+        except ValueError as exc:
+            raise UpstreamError("上游工具参数不完整") from exc
+        if not isinstance(parsed, dict):
+            raise UpstreamError("上游工具参数必须是 JSON 对象")
+        yield _start_block("tool_use", {
+            "type": "tool_use", "id": state["id"] or _gen_tool_id(),
+            "name": state["name"], "input": {},
+        })
+        yield _sse_event("content_block_delta", {
+            "type": "content_block_delta", "index": open_block_index,
+            "delta": {"type": "input_json_delta", "partial_json": arguments},
+        })
         closed = _close_open_block()
         if closed:
             yield closed
 
-        # 若上游完全未输出任何内容块，补一个空 text 块保证 Anthropic 客户端兼容
-        if next_index == 0:
-            yield _start_block("text", {"type": "text", "text": ""})
-            closed = _close_open_block()
-            if closed:
-                yield closed
-
-        stop_reason = "tool_use" if saw_tool_calls else _map_finish_reason(finish_reason)
-        if not saw_upstream_usage and emitted_chars > 0:
-            output_tokens = max(1, emitted_chars // 3)
-        if on_usage is not None:
-            try:
-                on_usage({
-                    "input_tokens": input_tokens,
-                    "cache_read_input_tokens": cache_read_input_tokens,
-                    "cache_creation_input_tokens": cache_creation_input_tokens,
-                    "output_tokens": output_tokens,
-                } if saw_upstream_usage else None)
-            except Exception:
-                pass
-        yield _sse_event("message_delta", {
-            "type": "message_delta",
-            "delta": {
-                "stop_reason": stop_reason,
-                "stop_sequence": None,
-            },
-            "usage": {
+    stop_reason = "tool_use" if saw_tool_calls else _map_finish_reason(finish_reason)
+    if not saw_upstream_usage and emitted_chars > 0:
+        output_tokens = max(1, emitted_chars // 3)
+    if on_usage is not None:
+        try:
+            on_usage({
                 "input_tokens": input_tokens,
                 "cache_read_input_tokens": cache_read_input_tokens,
                 "cache_creation_input_tokens": cache_creation_input_tokens,
                 "output_tokens": output_tokens,
-            },
-        })
-        yield _sse_event("message_stop", {"type": "message_stop"})
-    finally:
-        await upstream.aclose()
+            } if saw_upstream_usage else None)
+        except Exception:
+            pass
+    yield _sse_event("message_delta", {
+        "type": "message_delta",
+        "delta": {
+            "stop_reason": stop_reason,
+            "stop_sequence": None,
+        },
+        "usage": {
+            "input_tokens": input_tokens,
+            "cache_read_input_tokens": cache_read_input_tokens,
+            "cache_creation_input_tokens": cache_creation_input_tokens,
+            "output_tokens": output_tokens,
+        },
+    })
+    yield _sse_event("message_stop", {"type": "message_stop"})
+
 
 
 def _estimate_text_tokens(text: str) -> int:
