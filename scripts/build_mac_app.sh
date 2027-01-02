@@ -69,7 +69,7 @@ compile_swift() {
         -target "${arch}-apple-macosx${MIN_MACOS}" \
         -framework SwiftUI \
         -framework AppKit \
-        "$ROOT_DIR/macos/DevEco2APIApp.swift" \
+        "$ROOT_DIR"/macos/*.swift \
         -o "$out"
 }
 compile_swift x86_64 "$X86_BIN_DIR/$APP_NAME"
@@ -84,6 +84,7 @@ if [ -f "$ROOT_DIR/macos/AppIcon.icns" ]; then
     cp "$ROOT_DIR/macos/AppIcon.icns" "$RESOURCES_DIR/AppIcon.icns"
 fi
 cp "$ROOT_DIR/main.py" "$BACKEND_DIR/main.py"
+cp "$ROOT_DIR/macos/settings_bridge.py" "$BACKEND_DIR/settings_bridge.py"
 cp "$ROOT_DIR/config.example.toml" "$BACKEND_DIR/config.example.toml"
 cp -R "$ROOT_DIR/deveco2api" "$BACKEND_DIR/deveco2api"
 find "$BACKEND_DIR" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true

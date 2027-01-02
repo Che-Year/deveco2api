@@ -88,10 +88,14 @@
                             <TextBlock Text="Anthropic &amp; OpenAI 本地网关 · 适配 ccswitch / Claude Code"
                                        FontSize="13" Foreground="#6B6E76" TextWrapping="Wrap" />
                         </StackPanel>
-                        <ToggleSwitch x:Name="ServiceToggle" Grid.Column="1" VerticalAlignment="Center"
-                                      MinWidth="0" OnContent="" OffContent=""
-                                      Toggled="ServiceToggle_Toggled"
-                                      AutomationProperties.Name="开启或停止本地服务" />
+                        <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2" HorizontalAlignment="Right">
+                            <ToggleSwitch x:Name="ServiceToggle" HorizontalAlignment="Center"
+                                          MinWidth="0" OnContent="" OffContent=""
+                                          Toggled="ServiceToggle_Toggled"
+                                          AutomationProperties.Name="开启或停止本地服务" />
+                            <HyperlinkButton Content="监控" Click="ShowMonitor_Click" Padding="6,2" HorizontalAlignment="Center"
+                                             ToolTipService.ToolTip="请求明细与用量趋势"/>
+                        </StackPanel>
                     </Grid>
 
                     <!-- ================= ccswitch 连接信息 ================= -->
@@ -236,6 +240,7 @@
                                     </Grid>
                                 </StackPanel>
 
+                                <ContentControl x:Name="EditorHost" HorizontalContentAlignment="Stretch"/>
                                 <TextBlock x:Name="ProtocolHint" Style="{StaticResource HintStyle}" />
                             </StackPanel>
                         </Border>
@@ -462,5 +467,7 @@
                 </StackPanel>
             </Border>
         </ScrollViewer>
+        <ContentControl x:Name="MonitorHost" Grid.Row="1" Visibility="Collapsed"
+                        HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch" />
     </Grid>
 </Window>

@@ -20,15 +20,17 @@ public sealed partial class MainWindow : Window
     private static readonly Regex AnsiRegex = new(@"\x1B\[[0-9;?]*[ -/]*[@-~]", RegexOptions.Compiled);
 
     private readonly ConfigStore _store = new();
+    private UiEditableSettings _loadedSettings = null!;
     private readonly BackendService _backend;
+    private readonly ModelEditor _editor = new();
+    private readonly MonitorView _monitor = new();
+    private readonly CancellationTokenSource _lifetime = new();
     private readonly StringBuilder _log = new();
     private readonly DispatcherTimer _statusTimer;
     private bool _suppressEvents;
-    private bool _pollingStatus;
     private bool _saving;
     private bool _loginInProgress;
     private bool _configReadOnlyNoticeShown;
-    private bool _hasUpstreamModels;
     private string _lastUserName = "";
     private bool _lastLoggedIn;
 
@@ -53,6 +55,10 @@ public sealed partial class MainWindow : Window
 
         ConfigureWindow();
         LoadConfigIntoUi();
+        EditorHost.Content = _editor;
+        _editor.Connect(_store, ModelBox, AutoMapCheck, PassThroughImagesCheck);
+        MonitorHost.Content = _monitor;
+        _monitor.Back += () => ShowMonitor(false);
         if (_store.IsReadOnly)
         {
             EnterConfigReadOnlyMode();
@@ -71,6 +77,12 @@ public sealed partial class MainWindow : Window
         _statusTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(2.5) };
         _statusTimer.Tick += StatusTimer_Tick;
         _statusTimer.Start();
+        VisibilityChanged += (_, _) => UpdatePolling();
+        AppWindow.Changed += (_, args) =>
+        {
+            if (args.DidPresenterChange || args.DidVisibilityChange || args.DidSizeChange)
+                UpdatePolling();
+        };
         Closed += MainWindow_Closed;
 
         AppendLogLine($"工作配置: {_store.ConfigPath}");
@@ -157,9 +169,30 @@ public sealed partial class MainWindow : Window
         }
     }
 
+    private void ShowMonitor_Click(object sender, RoutedEventArgs e) => ShowMonitor(true);
+
+    private void ShowMonitor(bool show)
+    {
+        PageScroll.Visibility = show ? Visibility.Collapsed : Visibility.Visible;
+        MonitorHost.Visibility = show ? Visibility.Visible : Visibility.Collapsed;
+        UpdatePolling();
+    }
+
+    private void UpdatePolling()
+    {
+        if (_lifetime.IsCancellationRequested) return;
+        var visible = Visible && AppWindow.Presenter is not OverlappedPresenter { State: OverlappedPresenterState.Minimized };
+        if (visible) _statusTimer.Start();
+        else _statusTimer.Stop();
+        _monitor.SetActive(_backend, visible && MonitorHost.Visibility == Visibility.Visible);
+    }
+
     private void MainWindow_Closed(object sender, WindowEventArgs args)
     {
         _statusTimer.Stop();
+        _lifetime.Cancel();
+        _lifetime.Dispose();
+        _monitor.SetActive(_backend, false);
         _backend.LogReceived -= OnBackendLog;
         _backend.StateChanged -= OnBackendStateChanged;
         _backend.Dispose();
@@ -171,6 +204,7 @@ public sealed partial class MainWindow : Window
         try
         {
             var c = _store.Config;
+            _loadedSettings = UiEditableSettings.From(c);
             PortBox.Text = c.Server.Port.ToString();
             ApiKeyBox.Text = c.Server.ApiKey;
             ModelBox.Text = c.Deveco.Model;
@@ -219,6 +253,7 @@ public sealed partial class MainWindow : Window
             ApiKeyBox.IsEnabled = false;
             ModelBox.IsEnabled = false;
             ModelDropDownButton.IsEnabled = false;
+            EditorHost.IsEnabled = false;
             SessionReuseCheck.IsEnabled = false;
             AutoMapCheck.IsEnabled = false;
             PassThroughImagesCheck.IsEnabled = false;
@@ -401,6 +436,12 @@ public sealed partial class MainWindow : Window
             return;
         }
 
+        var draft = _editor.GetDraft();
+        if (draft == null)
+        {
+            await ShowMessageAsync("别名配置错误", "请在模型能力与别名中修正提示的问题。");
+            return;
+        }
         var model = string.IsNullOrWhiteSpace(ModelBox.Text) ? ConfigDefaults.DefaultModel : ModelBox.Text.Trim();
         var edits = new UiEditableSettings(
             port,
@@ -412,22 +453,22 @@ public sealed partial class MainWindow : Window
 
         _saving = true;
         SaveButton.IsEnabled = false;
+        EditorHost.IsEnabled = false;
+        var wasActive = _backend.IsRunning || _backend.IsStarting;
         try
         {
             // Stop the backend first so any token refresh it made is flushed to config.toml
             // before we re-read the latest file and patch only the UI-owned keys.
-            var wasActive = _backend.IsRunning || _backend.IsStarting;
             if (wasActive) await _backend.StopAsync();
 
-            var saved = _store.SaveUiSettings(edits);
-            // 旧默认模型（如 1017）保存时会迁移为新默认，同步回输入框显示
-            ModelBox.Text = saved.Deveco.Model;
+            var saved = _store.SaveUiSettings(edits, draft, _loadedSettings);
             _store.Prefs.AutoStart = AutoStartCheck.IsChecked == true;
             _store.Prefs.ProtocolMode = ProtocolCombo.SelectedItem is ComboBoxItem { Tag: string tag } && tag == "openai"
                 ? "openai"
                 : "anthropic";
             _store.SavePrefs();
-            ApplyProtocolTexts();
+            LoadConfigIntoUi();
+            _editor.LoadAliases();
             AppendLogLine(
                 $"配置已保存 (model={saved.Deveco.Model}, port={saved.Server.Port}, " +
                 $"session_reuse={saved.Deveco.SessionReuse}, pass_through_images={saved.Deveco.PassThroughImages})；正在重启本地服务使设置生效...");
@@ -438,11 +479,13 @@ public sealed partial class MainWindow : Window
             AppendLogLine("保存配置失败: " + ex.Message);
             await ShowMessageAsync("保存失败", ex.Message);
             if (_store.IsReadOnly) EnterConfigReadOnlyMode();
+            else if (wasActive) await StartServiceAsync();
         }
         finally
         {
             _saving = false;
             SaveButton.IsEnabled = !_store.IsReadOnly;
+            EditorHost.IsEnabled = !_store.IsReadOnly;
         }
     }
 
@@ -475,146 +518,13 @@ public sealed partial class MainWindow : Window
         }
     }
 
-    private async void StatusTimer_Tick(object? sender, object e)
-    {
-        if (!_backend.IsRunning || _pollingStatus) return;
-        _pollingStatus = true;
-        try
-        {
-            var status = await _backend.FetchStatusAsync();
-            if (status == null) return;
-            _lastLoggedIn = status.LoggedIn;
-            _lastUserName = status.UserName;
-            SetAccountUi(status.LoggedIn, status.UserName);
-            UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
-            UpdateUsageUi(status.Usage, status.EstimatedHitPercent);
-            if (status.RequestCount > 0)
-            {
-                RequestCountText.Text = $"本次运行已转发 {status.RequestCount} 次请求";
-                RequestCountText.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                RequestCountText.Visibility = Visibility.Collapsed;
-            }
-        }
-        finally
-        {
-            _pollingStatus = false;
-        }
-    }
-
-    /// <summary>根据后端返回的配额刷新用量卡片；无数据或未登录时隐藏。</summary>
-    private void UpdateQuotaUi(QuotaInfo? quota)
-    {
-        if (quota?.Period is null)
-        {
-            QuotaSection.Visibility = Visibility.Collapsed;
-            return;
-        }
-        var p = quota.Period;
-        QuotaSection.Visibility = Visibility.Visible;
-        QuotaPercentText.Text = $"{p.PercentLeft:0.0}% 剩余";
-        QuotaPercentText.Foreground = new SolidColorBrush(QuotaColor(p.PercentLeft));
-        QuotaBar.Value = Math.Clamp(p.PercentLeft, 0, 100);
-        QuotaBar.Foreground = new SolidColorBrush(QuotaColor(p.PercentLeft));
-        QuotaUsedText.Text = $"{FormatTokens(p.Used)} / {FormatTokens(p.Total)}";
-
-        var label = quota.Primary switch
-        {
-            "hourly" => "每日额度",
-            "weekly" => "每周额度",
-            "monthly" => "每月额度",
-            _ => "额度",
-        };
-        if (quota.StaleAt is not null) label += $" · 上次更新 {quota.StaleAt}";
-        QuotaResetText.Text = string.IsNullOrWhiteSpace(p.ResetTime)
-            ? label
-            : $"{label} · 重置：{p.ResetTime}";
-    }
-
-    /// <summary>根据后端返回的 usage 刷新用量统计卡片；无数据时隐藏（旧后端没有该字段）。</summary>
-    private void UpdateUsageUi(UsageTotals? usage, double? estimatedHitPercent)
-    {
-        if (usage is null)
-        {
-            UsageSection.Visibility = Visibility.Collapsed;
-            return;
-        }
-        UsageSection.Visibility = Visibility.Visible;
-        UsagePrefixText.Visibility = estimatedHitPercent.HasValue ? Visibility.Visible : Visibility.Collapsed;
-        UsagePrefixText.Text = $"最近请求前缀复用（估算）  ~{estimatedHitPercent:F1}%";
-        CacheReadNote.Visibility = usage.CacheReadInputTokens > 0 ? Visibility.Collapsed : Visibility.Visible;
-        CacheWriteNote.Visibility = usage.CacheCreationInputTokens > 0 ? Visibility.Collapsed : Visibility.Visible;
-        UsageTotalText.Text = FormatTokenCount(usage.TotalTokens);
-        UsageInputText.Text = FormatTokenCount(usage.InputTokens);
-        UsageOutputText.Text = FormatTokenCount(usage.OutputTokens);
-        UsageCacheReadText.Text = FormatTokenCount(usage.CacheReadInputTokens);
-        UsageCacheCreateText.Text = FormatTokenCount(usage.CacheCreationInputTokens);
-        UsageRequestsText.Text = usage.UnreportedRequests > 0
-            ? $"已统计 {usage.Requests} 次 · 未上报 {usage.UnreportedRequests} 次"
-            : $"已统计 {usage.Requests} 次";
-    }
-
-    /// <summary>用量统计卡片里的数值：小于 100 万显示精确值（带千分位），大数字才缩写为 m / b。</summary>
-    private static string FormatTokenCount(long value)
-    {
-        return value >= 1_000_000 ? FormatTokens(value) : value.ToString("N0", System.Globalization.CultureInfo.InvariantCulture);
-    }
-
-    /// <summary>剩余不足 3% 红色、不足 10% 橙色，其余使用强调蓝。</summary>
-    private static Color QuotaColor(double percentLeft)
-    {
-        if (percentLeft <= 3) return Color.FromArgb(255, 209, 52, 56);
-        if (percentLeft <= 10) return Color.FromArgb(255, 194, 116, 10);
-        return Color.FromArgb(255, 47, 111, 237);
-    }
-
-    /// <summary>按客户端口径把 token 数换算为 m / b 单位。</summary>
-    private static string FormatTokens(long value)
-    {
-        var millions = value / 1_000_000.0;
-        return millions >= 1000
-            ? $"{millions / 1000:0.0}b"
-            : $"{millions:0.0}m";
-    }
-
-    private async void RefreshQuotaButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (!_backend.IsRunning)
-        {
-            AppendLogLine("请先开启服务后再刷新用量");
-            return;
-        }
-        RefreshQuotaButton.IsEnabled = false;
-        try
-        {
-            var status = await _backend.FetchStatusAsync(refreshQuota: true);
-            if (status == null)
-            {
-                AppendLogLine("刷新用量失败：后端无响应");
-                return;
-            }
-            UpdateQuotaUi(status.LoggedIn ? status.Quota : null);
-            UpdateUsageUi(status.Usage, status.EstimatedHitPercent);
-        }
-        catch (Exception ex)
-        {
-            AppendLogLine("刷新用量失败: " + ex.Message);
-        }
-        finally
-        {
-            RefreshQuotaButton.IsEnabled = true;
-        }
-    }
-
     private void OnBackendLog(string line)
     {
         DispatcherQueue.TryEnqueue(() => AppendLogLine(line));
     }
 
     // ------------------------------------------------------------------
-    // Clipboard / protocol / models
+    // Clipboard / protocol
     // ------------------------------------------------------------------
     private async void CopyUrlButton_Click(object sender, RoutedEventArgs e)
         => await CopyWithFeedbackAsync(UrlBox.Text, CopyUrlText);
@@ -663,67 +573,6 @@ public sealed partial class MainWindow : Window
         _store.Prefs.ProtocolMode = mode;
         _store.SavePrefs();
         ApplyProtocolTexts();
-    }
-
-    private async Task SelectModelAsync(string modelId)
-    {
-        if (_store.IsReadOnly || _saving) return;
-        var id = modelId?.Trim() ?? "";
-        if (id.Length == 0) return;
-        ModelBox.Text = id;
-        await SaveSettingsAndRestartAsync();
-    }
-
-    private async void RefreshModelsButton_Click(object sender, RoutedEventArgs e)
-    {
-        if (!_backend.IsRunning)
-        {
-            AppendLogLine("请先开启服务后再拉取模型列表");
-            return;
-        }
-        try
-        {
-            var ids = await _backend.FetchModelsAsync();
-            if (ids.Count == 0)
-            {
-                AppendLogLine("上游未返回可用模型");
-                return;
-            }
-            var flyout = ModelDropDownButton.Flyout as MenuFlyout;
-            flyout?.Items.Clear();
-            foreach (var id in ids)
-            {
-                var item = new MenuFlyoutItem { Text = id };
-                // 选定即持久化并重启服务生效：以前只改 ModelBox.Text，不点“保存并重启服务”
-                // 重启程序后又回到旧模型；运行中的后端也可能用旧 config 快照把 model 写回旧值
-                item.Click += async (_, _) =>
-                {
-                    await SelectModelAsync(id);
-                };
-                flyout?.Items.Add(item);
-            }
-            _hasUpstreamModels = true;
-            AppendLogLine($"已获取 {ids.Count} 个可用模型: {string.Join(", ", ids)}");
-        }
-        catch (Exception ex)
-        {
-            AppendLogLine("拉取模型列表失败: " + ex.Message);
-        }
-    }
-
-    private void ModelsFlyout_Opening(object sender, object e)
-    {
-        if (_hasUpstreamModels || sender is not MenuFlyout flyout) return;
-        flyout.Items.Clear();
-        var current = ModelBox.Text.Trim();
-        if (current.Length == 0)
-        {
-            flyout.Items.Add(new MenuFlyoutItem { Text = "请先输入模型或刷新列表", IsEnabled = false });
-            return;
-        }
-        var item = new MenuFlyoutItem { Text = current };
-        item.Click += async (_, _) => await SelectModelAsync(current);
-        flyout.Items.Add(item);
     }
 
     // ------------------------------------------------------------------

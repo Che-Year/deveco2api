@@ -27,6 +27,9 @@ def events(response):
 
 class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.enterContext(patch.dict("os.environ", {"DEVECO2API_MONITOR_PATH": str(Path(temporary.name) / "history.json")}))
         self.config = Config()
         self.config.deveco.auth.access_token = "test"
         self.config.deveco.keepalive_hours = 0
@@ -53,6 +56,43 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
     async def asyncTearDown(self):
         await self.client.aclose()
         await self.lifespan.__aexit__(None, None, None)
+
+    async def test_disconnect_while_waiting_for_first_frame(self):
+        for route in ROUTES:
+            started = asyncio.Event()
+            closed = []
+
+            class SlowStream(httpx.AsyncByteStream):
+                async def __aiter__(self):
+                    started.set()
+                    await asyncio.Event().wait()
+                    yield frame({"content": "late"})
+
+                async def aclose(self):
+                    closed.append(True)
+
+            async def serve(request):
+                return httpx.Response(200, stream=SlowStream())
+
+            async def disconnect(scope, receive, send):
+                first = await receive()
+
+                async def client_receive():
+                    nonlocal first
+                    if first is not None:
+                        event, first = first, None
+                        return dict(event, more_body=False)
+                    await started.wait()
+                    return {"type": "http.disconnect"}
+
+                await self.app(scope, client_receive, send)
+
+            self.body = serve
+            async with httpx.AsyncClient(transport=httpx.ASGITransport(app=disconnect),
+                                         base_url="http://test", headers=self.client.headers) as client:
+                response = await asyncio.wait_for(client.post(route, json=BODY), timeout=2)
+            self.assertEqual(response.status_code, 499)
+            self.assertEqual(closed, [True])
 
     async def test_first_text_reaches_client_before_second_chunk(self):
         for route in ROUTES:
@@ -221,6 +261,34 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(anthropic["input_tokens"], 500 - (expected or 0))
             openai = events(await self.client.post(ROUTES[1], json=BODY))[-1]["usage"]
             self.assertEqual(openai.get("prompt_tokens_details", {}).get("cached_tokens"), expected)
+
+    async def test_second_tool_arrives_after_first_delta(self):
+        from deveco2api.anthropic_sse import openai_sse_to_anthropic_sse
+
+        async def chunks():
+            for index, name, args in [
+                (0, "look", ""), (0, "up", ""), (0, "", '{"q":"'),
+                (1, "save", "{}"), (0, "", '中文"}'),
+            ]:
+                call = {"index": index, "id": str(index),
+                        "function": {"name": name, "arguments": args}}
+                yield {"choices": [{"delta": {"tool_calls": [call]}}]}
+                if index == 0 and args == '{"q":"':
+                    self.assertEqual(parts, [args], "first delta must precede the next upstream frame")
+
+        starts, stops, parts = [], [], []
+        async for event in openai_sse_to_anthropic_sse(chunks(), "mock"):
+            data = json.loads(event.split("data: ", 1)[1])
+            if data["type"] == "content_block_start":
+                self.assertEqual(len(starts), len(stops))
+                starts.append(data["content_block"]["name"])
+            elif data["type"] == "content_block_delta":
+                parts.append(data["delta"]["partial_json"])
+            elif data["type"] == "content_block_stop":
+                stops.append(data["index"])
+        self.assertEqual(starts, ["lookup", "save"])
+        self.assertEqual(stops, [0, 1])
+        self.assertEqual(parts, ['{"q":"', '中文"}', '{}'])
 
     async def test_interleaved_tools(self):
         for index, part in [(0, '{"a":'), (1, '{"b":'), (0, "1}"), (1, "2}")]:

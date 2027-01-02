@@ -5,6 +5,8 @@
 from __future__ import annotations
 
 import json
+import os
+import tempfile
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -157,6 +159,11 @@ class MockAnthropicUpstream(BaseHTTPRequestHandler):
 
 
 def run() -> None:
+    with tempfile.TemporaryDirectory(prefix="de2a-anthropic-") as folder:
+        _run(folder)
+
+
+def _run(folder: str) -> None:
     server = ThreadingHTTPServer(("127.0.0.1", 0), MockAnthropicUpstream)
     port = server.server_address[1]
     t = threading.Thread(target=server.serve_forever, daemon=True)
@@ -171,7 +178,7 @@ def run() -> None:
         cfg.deveco.model_aliases = {"my-deepseek": DEFAULT_MODEL}
         cfg.deveco.auth = DevEcoAuthConfig(access_token="tok-123", user_name="测试用户", user_id="u1")
 
-        client = TestClient(create_app(cfg, "/tmp/unused_deveco_test.toml"))
+        client = TestClient(create_app(cfg, monitor_path=os.path.join(folder, "monitor-history.json")))
 
         # 1. Auth rejection
         r = client.post("/v1/messages", json={"model": "claude-sonnet-4-5", "messages": [{"role": "user", "content": "hi"}]})

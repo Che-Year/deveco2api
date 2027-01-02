@@ -254,7 +254,7 @@ def main() -> int:
         jwt_token="jwt-1", access_token=OLD_TOKEN, refresh_token="r1", user_id="u1", user_name="tester"
     )
     tmpdir = Path(tempfile.mkdtemp(prefix="deveco2api-test-"))
-    app = create_app(config, str(tmpdir / "config.toml"))
+    app = create_app(config, str(tmpdir / "config.toml"), monitor_path=tmpdir / "history.json")
     hdr = {"Authorization": f"Bearer {API_KEY}"}
 
     with TestClient(app) as client:
@@ -487,7 +487,7 @@ def main() -> int:
     cfg2.deveco.keepalive_hours = 0.0005  # ≈1.8s，便于实测
     cfg2.deveco.auth = DevEcoAuthConfig(jwt_token="jwt-1", access_token=NEW_TOKEN)
     tmpdir2 = Path(tempfile.mkdtemp(prefix="deveco2api-keepalive-"))
-    app2 = create_app(cfg2, str(tmpdir2 / "config.toml"))
+    app2 = create_app(cfg2, str(tmpdir2 / "config.toml"), monitor_path=tmpdir2 / "history.json")
     n0 = len([q for q in REQS if q["kind"] == "refresh"])
     with TestClient(app2) as client2:
         deadline = time.time() + 8
@@ -507,7 +507,7 @@ def main() -> int:
     cfg3.deveco.base_url = base
     cfg3.deveco.auth = DevEcoAuthConfig(jwt_token="jwt-1", access_token=NEW_TOKEN, user_name="tester")
     tmpdir3 = Path(tempfile.mkdtemp(prefix="deveco2api-usage-"))
-    app3 = create_app(cfg3, str(tmpdir3 / "config.toml"))
+    app3 = create_app(cfg3, str(tmpdir3 / "config.toml"), monitor_path=tmpdir3 / "history.json")
     zeros = {
         "requests": 0, "unreported_requests": 0, "input_tokens": 0, "output_tokens": 0,
         "cache_read_input_tokens": 0, "cache_creation_input_tokens": 0, "total_tokens": 0,

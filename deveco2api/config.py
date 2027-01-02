@@ -211,11 +211,14 @@ def _config_lock(path: Path):
         yield
 
 
-def _write_config(config: Config, path: Path) -> None:
+
+def _atomic_write_toml(data: dict[str, Any], path: Path) -> None:
+    """原子写入已解析的 TOML 顶层映射；失败时不留下半截文件。调用方负责持锁。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
     tmp = tempfile.NamedTemporaryFile(dir=path.parent, prefix=path.name + ".", delete=False)
     try:
         with tmp:
-            tomli_w.dump(config.to_dict(), tmp)
+            tomli_w.dump(data, tmp)
             tmp.flush()
             os.fsync(tmp.fileno())
         os.replace(tmp.name, path)
@@ -223,22 +226,100 @@ def _write_config(config: Config, path: Path) -> None:
         Path(tmp.name).unlink(missing_ok=True)
 
 
+def _read_raw_toml(path: Path) -> dict[str, Any]:
+    with path.open("rb") as f:
+        return tomllib.load(f)
+
+
+def _write_config(config: Config, path: Path, raw: dict[str, Any]) -> None:
+    """保留未建模字段。别名表整体替换，以便删除已移除的条目。"""
+    for table, fields in config.to_dict().items():
+        previous = raw.get(table)
+        if not isinstance(previous, dict) or not isinstance(fields, dict):
+            raw[table] = fields
+            continue
+        if table == "deveco" and isinstance(previous.get("auth"), dict):
+            fields["auth"] = {**previous["auth"], **fields["auth"]}
+        raw[table] = {**previous, **fields}
+    _atomic_write_toml(raw, path)
+
+
 def save_config(config: Config, path: str | Path = "config.toml") -> None:
     path = Path(path)
     with _config_lock(path):
-        _write_config(config, path)
+        raw = _read_raw_toml(path) if path.exists() else {}
+        _write_config(config, path, raw)
 
 
 @contextmanager
 def edit_config(path: str | Path, default: Config | None = None):
-    """持锁读取并合并字段。已存在但无法解析的文件保留原样。"""
+    """持锁读取最新配置，解析失败时保留原文件。"""
     path = Path(path)
     with _config_lock(path):
-        config = load_config(path) if path.exists() else (default or Config())
+        exists = path.exists()
+        raw = _read_raw_toml(path) if exists else {}
+        config = Config.from_dict(raw) if exists else (default or Config())
         yield config
-        _write_config(config, path)
+        _write_config(config, path, raw)
 
 
 def save_auth_to_config(config: Config, path: str | Path = "config.toml") -> None:
     with edit_config(path, config) as fresh:
         fresh.deveco.auth = config.deveco.auth
+
+
+# ---------------------------------------------------------------------------
+# 模型别名校验与解析（配置编辑 / 界面预览 / 请求解析共用同一套规则）
+# ---------------------------------------------------------------------------
+
+class AliasError(ValueError):
+    """别名配置不合法（面向界面的说明文字）。"""
+
+
+def validate_model_aliases(raw: Any) -> dict[str, str]:
+    """规范化并校验 model_aliases：拒绝重复别名、空别名、空目标、循环引用。
+
+    保留每项的插入顺序；仅去掉首尾空白（与 resolve_anthropic_model 的匹配方式一致）。
+    """
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise AliasError("model_aliases 必须是「别名 = 目标模型」的对象")
+    aliases: dict[str, str] = {}
+    for name, target in raw.items():
+        name_s = str(name).strip() if name is not None else ""
+        target_s = str(target).strip() if target is not None else ""
+        if not name_s:
+            raise AliasError("别名不能为空")
+        if not target_s:
+            raise AliasError(f"别名 {name_s} 的目标模型不能为空")
+        if name_s in aliases:
+            raise AliasError(f"别名 {name_s} 重复")
+        aliases[name_s] = target_s
+    # 循环检测：别名 A -> 别名 B -> ... -> A（目标必须最终落到一个非别名的模型名）
+    for start in aliases:
+        seen: list[str] = []
+        current = start
+        while current in aliases:
+            if current in seen:
+                cycle = " → ".join(seen[seen.index(current):] + [current])
+                raise AliasError(f"别名存在循环引用：{cycle}")
+            seen.append(current)
+            current = aliases[current]
+    return aliases
+
+
+def resolve_model_id(requested_model: str, config: Config) -> tuple[str, str]:
+    """解析客户端模型名 → (上游模型 ID, 来源)。来源：alias / default(空模型名) / auto_claude / passthrough。"""
+    req = (requested_model or "").strip()
+    aliases = config.deveco.model_aliases or {}
+    if req and req in aliases:
+        target = str(aliases[req] or "").strip()
+        if target:
+            return target, "alias"
+        return config.deveco.model, "default"
+    if not req:
+        return config.deveco.model, "default"
+    if config.deveco.auto_map_claude_models and req.lower().startswith("claude-"):
+        return config.deveco.model, "auto_claude"
+    return req, "passthrough"

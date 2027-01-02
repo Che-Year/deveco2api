@@ -5,6 +5,7 @@ using System.Text.Json.Serialization;
 using System.Text.RegularExpressions;
 using Microsoft.Win32;
 using Tomlyn;
+using Tomlyn.Parsing;
 using Tomlyn.Serialization;
 
 namespace DevEco2API.Services;
@@ -84,12 +85,25 @@ public sealed record UiEditableSettings(
     string Model,
     bool SessionReuse,
     bool AutoMapClaudeModels,
-    bool PassThroughImages);
+    bool PassThroughImages)
+{
+    internal static UiEditableSettings From(AppConfigModel config) =>
+        new(config.Server.Port, config.Server.ApiKey, config.Deveco.Model, config.Deveco.SessionReuse,
+            config.Deveco.AutoMapClaudeModels, config.Deveco.PassThroughImages);
+
+    internal UiEditableSettings Merge(UiEditableSettings original, AppConfigModel latest) =>
+        new(Port == original.Port ? latest.Server.Port : Port,
+            ApiKey == original.ApiKey ? latest.Server.ApiKey : ApiKey,
+            Model == original.Model ? latest.Deveco.Model : Model,
+            SessionReuse == original.SessionReuse ? latest.Deveco.SessionReuse : SessionReuse,
+            AutoMapClaudeModels == original.AutoMapClaudeModels ? latest.Deveco.AutoMapClaudeModels : AutoMapClaudeModels,
+            PassThroughImages == original.PassThroughImages ? latest.Deveco.PassThroughImages : PassThroughImages);
+}
 
 /// <summary>
 /// Owns %APPDATA%\DevEco2API\{config.toml,ui_prefs.json} and the startup registry entry.
 /// SaveUiSettings patches only the UI-owned keys in the latest on-disk TOML text: [deveco.auth]
-/// (tokens written by the Python backend / login subprocess), model_aliases, thinking_models,
+/// (tokens written by the Python backend / login subprocess), unedited aliases, thinking_models,
 /// vision_models and every other untouched section are preserved byte-for-byte.
 /// </summary>
 public sealed class ConfigStore
@@ -182,6 +196,8 @@ public sealed class ConfigStore
         return model;
     }
 
+    internal Dictionary<string, string> ReadAliases() => ReadConfigFromDisk().Deveco.ModelAliases;
+
     private AppConfigModel ReadConfigFromDisk()
     {
         var text = File.ReadAllText(ConfigPath, Encoding.UTF8);
@@ -207,12 +223,13 @@ public sealed class ConfigStore
     }
 
     /// <summary>
-    /// Saves only the six UI-owned settings. Re-reads the latest config.toml from disk and
+    /// Saves editable settings and optional alias changes. Re-reads the latest config.toml from disk and
     /// patches those keys in the raw TOML text so tokens / aliases / model lists are never
     /// overwritten by a stale in-memory snapshot. Refuses to save if the file is missing or
     /// cannot be parsed (the original file is left untouched).
     /// </summary>
-    public AppConfigModel SaveUiSettings(UiEditableSettings settings)
+    public AppConfigModel SaveUiSettings(UiEditableSettings settings, AliasDraft? aliases = null,
+        UiEditableSettings? original = null)
     {
         if (IsReadOnly)
             throw new InvalidOperationException("配置文件读取失败，当前为只读模式，已取消保存以保护原文件。");
@@ -237,10 +254,11 @@ public sealed class ConfigStore
             }
         }
         string raw;
+        AppConfigModel latest;
         try
         {
             raw = File.ReadAllText(ConfigPath, Encoding.UTF8);
-            _ = ParseAndNormalize(raw); // validate before patching
+            latest = ParseAndNormalize(raw);
         }
         catch (Exception ex)
         {
@@ -249,12 +267,14 @@ public sealed class ConfigStore
         }
 
         // 旧默认模型 1017 已下线：用户手选的旧值也按新默认保存，避免写回一个不可用模型
+        if (original != null) settings = settings.Merge(original, latest);
         var effective = settings with { Model = ConfigDefaults.MigrateModel(settings.Model) };
+        var mergedAliases = aliases is { Changed: true } ? aliases.Merge(latest.Deveco.ModelAliases) : null;
         string patched;
         AppConfigModel parsed;
         try
         {
-            patched = ConfigTextPatcher.Apply(raw, effective);
+            patched = ConfigTextPatcher.Apply(raw, effective, mergedAliases);
             parsed = ParseAndNormalize(patched);
         }
         catch (Exception ex)
@@ -264,6 +284,7 @@ public sealed class ConfigStore
         }
 
         if (parsed.Server.Port != effective.Port ||
+            !ModelAliases.Equal(parsed.Deveco.ModelAliases, mergedAliases ?? latest.Deveco.ModelAliases) ||
             parsed.Server.ApiKey != effective.ApiKey ||
             parsed.Deveco.Model != effective.Model ||
             parsed.Deveco.SessionReuse != effective.SessionReuse ||
@@ -378,7 +399,7 @@ internal static class ConfigTextPatcher
 {
     private static readonly Regex HeaderRegex = new(@"^\s*\[", RegexOptions.Compiled);
 
-    public static string Apply(string text, UiEditableSettings settings)
+    public static string Apply(string text, UiEditableSettings settings, Dictionary<string, string>? aliases = null)
     {
         var newline = text.Contains("\r\n", StringComparison.Ordinal) ? "\r\n" : "\n";
         var trailingNewline = text.EndsWith('\n');
@@ -408,7 +429,30 @@ internal static class ConfigTextPatcher
 
         var result = string.Join(newline, lines);
         if (trailingNewline || result.Length > 0) result += newline;
-        return result;
+        if (aliases == null) return result;
+
+        // The backend and old UI versions wrote either a table or an inline dictionary.
+        // Remove just that TOML node, preserving unrelated settings, comments and auth.
+        var doc = SyntaxParser.Parse(result);
+        if (doc.HasErrors) throw new InvalidOperationException("无法解析现有别名配置。");
+        foreach (var table in doc.Tables.ToArray())
+        {
+            var name = table.Name?.ToString().Trim();
+            if (name == "deveco.model_aliases")
+                doc.Tables.RemoveChild(table);
+            else if (name == "deveco")
+            {
+                foreach (var item in table.Items.ToArray())
+                    if (item.Key?.ToString().Trim() == "model_aliases")
+                        table.Items.RemoveChild(item);
+            }
+        }
+        var builder = new StringBuilder(doc.ToString());
+        if (builder.Length > 0 && builder[^1] != '\n') builder.Append(newline);
+        builder.Append("[deveco.model_aliases]").Append(newline);
+        foreach (var (key, target) in aliases)
+            builder.Append(Quote(key)).Append(" = ").Append(Quote(target)).Append(newline);
+        return builder.ToString();
     }
 
     private static void SetSectionValues(List<string> lines, string section, (string Key, string Value)[] values)

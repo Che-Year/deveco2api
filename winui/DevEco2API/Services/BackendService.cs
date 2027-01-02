@@ -39,10 +39,11 @@ public sealed class BackendService : IDisposable
     private bool _intentionalStop;
     private bool _disposed;
 
-    public BackendService(ConfigStore store)
+    public BackendService(ConfigStore store) : this(store, new HttpClientHandler { UseProxy = false }) { }
+
+    internal BackendService(ConfigStore store, HttpMessageHandler handler)
     {
         _store = store;
-        var handler = new HttpClientHandler { UseProxy = false };
         _http = new HttpClient(handler) { Timeout = Timeout.InfiniteTimeSpan };
     }
 
@@ -360,34 +361,37 @@ public sealed class BackendService : IDisposable
             total);
     }
 
-    public async Task<List<string>> FetchModelsAsync()
+    private async Task<string> QueryAsync(HttpMethod method, string path, CancellationToken cancellation, int seconds = 8)
     {
-        using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(30));
-        using var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/v1/models");
+        using var cts = CancellationTokenSource.CreateLinkedTokenSource(cancellation);
+        cts.CancelAfter(TimeSpan.FromSeconds(seconds));
+        using var request = new HttpRequestMessage(method, BaseUrl + path);
         var key = _store.Config.Server.ApiKey;
-        req.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
-        req.Headers.TryAddWithoutValidation("x-api-key", key);
-        using var resp = await _http.SendAsync(req, cts.Token).ConfigureAwait(false);
-        var body = await resp.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
-        if (!resp.IsSuccessStatusCode)
-        {
-            var detail = body.Length > 300 ? body[..300] : body;
-            throw new InvalidOperationException($"HTTP {(int)resp.StatusCode}: {detail.Replace('\n', ' ').Replace('\r', ' ')}");
-        }
-        var ids = new List<string>();
-        using var doc = JsonDocument.Parse(body);
-        if (doc.RootElement.TryGetProperty("data", out var data) && data.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in data.EnumerateArray())
-            {
-                if (item.TryGetProperty("id", out var id) && id.ValueKind == JsonValueKind.String)
-                {
-                    var value = id.GetString();
-                    if (!string.IsNullOrWhiteSpace(value)) ids.Add(value);
-                }
-            }
-        }
-        return ids;
+        request.Headers.TryAddWithoutValidation("Authorization", $"Bearer {key}");
+        request.Headers.TryAddWithoutValidation("x-api-key", key);
+        using var response = await _http.SendAsync(request, cts.Token).ConfigureAwait(false);
+        response.EnsureSuccessStatusCode();
+        return await response.Content.ReadAsStringAsync(cts.Token).ConfigureAwait(false);
+    }
+
+    internal async Task<List<ModelInfo>> FetchModelsAsync(CancellationToken cancellation)
+    {
+        var json = await QueryAsync(HttpMethod.Get, "/v1/models", cancellation, 30).ConfigureAwait(false);
+        return GatewayData.ReadModels(json);
+    }
+
+    internal async Task<MonitorSnapshot> FetchMonitorAsync(int days, CancellationToken cancellation)
+    {
+        var json = await QueryAsync(HttpMethod.Get, $"/api/monitor?days={days}", cancellation).ConfigureAwait(false);
+        return GatewayData.ReadMonitor(json);
+    }
+
+    internal async Task ClearMonitorAsync(CancellationToken cancellation)
+    {
+        var json = await QueryAsync(HttpMethod.Delete, "/api/monitor", cancellation).ConfigureAwait(false);
+        using var doc = JsonDocument.Parse(json);
+        if (!doc.RootElement.GetProperty("cleared").GetBoolean())
+            throw new IOException("清空失败，请检查本地存储。");
     }
 
     public async Task<int> RunLoginAsync()

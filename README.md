@@ -106,6 +106,16 @@ compat:
 
 保存后重启 DeepSeek Harness（或在模型设置中重新选择一次 `deveco / DeepSeek-V4.1-Flash-1214`），再重新添加图片发送。代理层对 OpenAI `/v1/chat/completions` 与 Anthropic `/v1/messages` 的图片透传均已有回归测试（`test_mock_upstream.py`、`test_anthropic.py`）。
 
+## 请求监控与模型设置
+
+在 macOS 或 Windows 主窗口打开「监控」，选择 7 天或 30 天趋势。按模型和状态筛选请求，选择一行查看详情。首字耗时从请求开始计到首个非空内容增量，生成速度按输出 Token 和生成时长计算。非流式请求及时间不足的记录会缺少这些指标。
+
+今日请求按本地自然日计算，重试计作同一次请求。缓存命中率用完整统计中的缓存读取量除以总输入量。估算值会单独标注。网关会保存最近 30 天汇总和最多 1,000 条明细，仅记录模型、协议、分类状态、时间及用量。可在监控页清空。默认文件为 macOS 的 `~/Library/Application Support/DevEco2API/monitor-history.json` 或 Windows 的 `%APPDATA%\DevEco2API\monitor-history.json`。命令行可用 `--data-dir` 指定目录。
+
+在「模型能力与别名」中查看上游报告的上下文和输出上限、工具和思考能力，以及本地图片配置。未提供的能力显示为未知。编辑别名时检查解析预览，保存后重启网关加载新配置。Anthropic 请求优先匹配显式别名，按目标模型名直接转发，再对未匹配的名称应用默认映射。
+
+工具参数必须是完整的 JSON 对象。非流式参数错误返回 502，已开始的流会发出协议内错误并终止。交错调用按工具分别聚合，校验通过后才结束对应的工具块。
+
 ## 配置文件说明
 
 桌面端会自动在以下位置创建并维护 `config.toml`：
@@ -167,6 +177,9 @@ powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet
 
 ## 接口列表
 
+- `GET /api/monitor?days=7` 获取今日汇总、趋势和请求明细，支持 `days=30`、`model`、`status`、`offset`、`limit`。
+- `DELETE /api/monitor` 清空监控历史。两项接口均沿用网关的 API Key 设置。
+
 - `GET /health`：健康检查
 - `GET /api/status`：桌面端运行与登录状态（不返回任何 token）
 - `GET /v1/models`：拉取上游可用模型及上下文/输出窗口元数据
@@ -177,6 +190,7 @@ powershell -ExecutionPolicy Bypass -File scripts\build_winui_release.ps1 -Dotnet
 ## 测试
 
 ```bash
+.venv/bin/python -m unittest discover
 .venv/bin/python test_anthropic.py
 .venv/bin/python test_mock_upstream.py
 

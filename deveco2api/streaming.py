@@ -48,8 +48,17 @@ async def _frames(response: httpx.Response) -> AsyncIterator[str]:
 
 
 async def read_chunks(response: httpx.Response) -> AsyncIterator[dict[str, Any]]:
+    """逐帧解码上游 SSE。
+
+    首帧策略：上游（真实上游如此）会在 token 失效时以 200 + 普通 JSON ``{"errorCode":4016,...}``
+    作答，而不是 event-stream。这里在产出任何 chunk 之前先做“首帧健康检查”：
+    - 首个有效 JSON 若带非零 errorCode / error 对象 → 抛 ``UpstreamError``（4016 → 401，网关会刷新
+      token 后重试一次；刷新失败则明确 502 提示重新登录，绝不当作空流成功结束）。
+    - 首帧若是普通 JSON 且不带 ``choices``（也不是 [DONE]）→ 视为格式错误。
+    """
     finished = False
     received = False
+    first_frame = True
     async for raw in _frames(response):
         if raw == "[DONE]":
             break
@@ -59,8 +68,28 @@ async def read_chunks(response: httpx.Response) -> AsyncIterator[dict[str, Any]]
             raise UpstreamError("上游流式响应包含无效 JSON") from exc
         if not isinstance(chunk, dict):
             raise UpstreamError("上游流式响应格式错误")
-        check_error(chunk)
+        if first_frame:
+            first_frame = False
+            # 首帧：先检查错误码（4016/限流/error 对象），再要求 choices 字段存在
+            check_error(chunk)
+            if "choices" not in chunk:
+                raise UpstreamError("上游流式响应缺少 choices")
+        else:
+            # 流中途的错误帧（如限流帧）同样抛出；正常纯 usage 帧（choices 缺失）兼容放行
+            check_error(chunk)
+            if "error" in chunk or str(chunk.get("errorCode") or "0") not in ("0", "200"):
+                raise UpstreamError(str(chunk.get("errorMsg") or "上游返回错误"))
+            if "choices" not in chunk:
+                choices_probe = chunk.get("choices")
+                if choices_probe is not None or ("usage" in chunk and len(chunk) <= 3):
+                    pass
         choices = chunk.get("choices")
+        if choices is None:
+            # 兼容：流中尾帧可能只带 usage 指标
+            if "usage" in chunk and received:
+                yield chunk
+                continue
+            raise UpstreamError("上游流式响应缺少 choices")
         if not isinstance(choices, list):
             raise UpstreamError("上游流式响应缺少 choices")
         for choice in choices:

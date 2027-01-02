@@ -40,6 +40,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--access-key", default="", help="登录中继访问口令（默认随机生成并打印）")
     parser.add_argument("--tunnel", action="store_true", help="自动启动 cloudflared 快速隧道并打印外网地址")
     parser.add_argument("--timeout", type=int, default=600, help="等待浏览器回调超时秒数（默认 600）")
+    parser.add_argument("--data-dir", default="", help="本地监控历史所在目录（默认用户数据目录，可用环境变量 DEVECO2API_DATA_DIR 覆盖）")
     return parser.parse_args(argv)
 
 
@@ -98,7 +99,8 @@ def main(argv: list[str] | None = None) -> int:
 
     host = args.host or config.server.host
     port = args.port or config.server.port
-    app = create_app(config, str(config_path))
+    history = Path(args.data_dir).expanduser() / "monitor-history.json" if args.data_dir else None
+    app = create_app(config, str(config_path), monitor_path=history)
 
     logger.info("启动 OpenAI 兼容 API: http://%s:%s/v1/chat/completions", host, port)
     logger.info("启动 Anthropic 兼容 API: http://%s:%s/v1/messages", host, port)
